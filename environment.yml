@@ -4,6 +4,8 @@ channels:
 dependencies:
   - python=3.11
   - numpy
+  - polars
+  - seaborn
   - omegaconf
   - catboost
   - pytest
