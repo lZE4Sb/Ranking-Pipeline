@@ -13,6 +13,17 @@ smoke-тест обучения ранжировщика на CPU.
 - Python 3.11
 - [conda](https://docs.conda.io/projects/conda/en/latest/user-guide/install/windows.html)
 
+## Файлы окружения
+
+- `environment.yml` — основное описание среды (conda): пакеты без жёстких
+  версий, удобно для создания окружения с нуля.
+- `conda-explicit-win64.txt` — точный снимок проверенного окружения Windows x64
+  (`conda list --explicit --name ranking_env`). Привязан к платформе; для
+  побайтового повторения версий:
+  `conda create --name ranking_env --file conda-explicit-win64.txt`.
+- `pyproject.toml` — минимальные зависимости кода и метаданные проекта;
+  не задаёт менеджер окружения.
+
 ## Установка
 
 Все команды выполняются из корня репозитория. Окружение создаётся один раз из
@@ -43,6 +54,7 @@ debug=False
 python -m pytest -q
 ```
 
-Три проверки: загрузка `config.yaml` и типы параметров, воспроизводимость
-seed для Python и NumPy, обучение `CatBoostRanker` с группировкой на CPU.
+Проверки этапа 01: загрузка и валидация `config.yaml` (типы и диапазон seed,
+тип debug), воспроизводимость seed для Python и NumPy, обучение `CatBoostRanker`
+с группировкой на CPU и конечность/воспроизводимость прогнозов.
 Тесты не скачивают датасеты и веса моделей.
