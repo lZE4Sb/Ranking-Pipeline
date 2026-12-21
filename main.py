@@ -4,8 +4,9 @@ import sys
 from pathlib import Path
 
 import polars as pl
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
+from src.baselines import make_baseline
 from src.data import (
     DEFAULT_LABELS,
     assign_splits,
@@ -14,6 +15,7 @@ from src.data import (
     validate_dataset,
 )
 from src.env import seed_everything
+from src.metrics import METRICS, PROTOCOL_METRICS, evaluate_protocol
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
 
@@ -109,6 +111,68 @@ def _validate_data(root: DictConfig) -> None:
         raise ValueError(f"data.split fractions must sum to 1, got {total}")
 
 
+def _validate_metrics(root: DictConfig) -> None:
+    metrics = _section(root, "metrics")
+
+    ks = _field(metrics, "metrics.ks")
+    if not isinstance(ks, ListConfig) or len(ks) == 0:
+        raise ValueError("metrics.ks must be a non-empty list of positive ints")
+    seen_ks: set[int] = set()
+    for k in ks:
+        if type(k) is not int or k <= 0:
+            raise ValueError(f"metrics.ks entries must be positive ints, got {k!r}")
+        if k in seen_ks:
+            raise ValueError(f"metrics.ks has duplicate value {k}")
+        seen_ks.add(k)
+
+    min_label = _field(metrics, "metrics.min_label")
+    if type(min_label) is not int:
+        raise TypeError(
+            f"metrics.min_label must be an int, got {type(min_label).__name__}"
+        )
+
+    names = _field(metrics, "metrics.names")
+    if not isinstance(names, ListConfig) or len(names) == 0:
+        raise ValueError("metrics.names must be a non-empty list")
+    seen_names: set[str] = set()
+    for name in names:
+        if type(name) is not str or name not in METRICS:
+            raise ValueError(f"metrics.names contains unknown metric {name!r}")
+        if name in seen_names:
+            raise ValueError(f"metrics.names has duplicate value {name!r}")
+        seen_names.add(name)
+
+    protocols = _field(metrics, "metrics.protocols")
+    if not isinstance(protocols, DictConfig):
+        raise TypeError(
+            f"metrics.protocols must be a mapping, got {type(protocols).__name__}"
+        )
+    for protocol, metric_list in protocols.items():
+        if protocol not in PROTOCOL_METRICS:
+            raise ValueError(
+                f"metrics.protocols contains unknown protocol {protocol!r}"
+            )
+        if not isinstance(metric_list, ListConfig) or len(metric_list) == 0:
+            raise ValueError(
+                f"metrics.protocols.{protocol} must be a non-empty list"
+            )
+        allowed = PROTOCOL_METRICS[protocol]
+        for name in metric_list:
+            if name not in METRICS:
+                raise ValueError(
+                    f"metrics.protocols.{protocol} contains unknown metric {name!r}"
+                )
+            if name not in allowed:
+                raise ValueError(
+                    f"metric {name!r} is not allowed in protocol {protocol!r}"
+                )
+            if name not in seen_names:
+                raise ValueError(
+                    f"metric {name!r} in protocol {protocol!r} "
+                    "is missing from metrics.names"
+                )
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -116,6 +180,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
     _validate_general(cfg)
     _validate_data(cfg)
+    _validate_metrics(cfg)
     return cfg
 
 
@@ -210,6 +275,93 @@ def run_synthetic(cfg: DictConfig) -> dict:
     return {"summary": summary, "empty_with_positive": empty_with_positive}
 
 
+def run_baselines(cfg: DictConfig) -> list[dict]:
+    """Сравнить constant/random baseline на синтетике по настроенным протоколам."""
+    seed = cfg.general.seed
+    data_cfg = cfg.data
+    split_cfg = data_cfg.split
+    is_search = data_cfg.task == "search"
+
+    ds = make_synthetic_dataset(seed=seed)
+    validate_dataset(
+        ds.requests,
+        ds.candidates,
+        ds.judgments,
+        allowed_labels=list(data_cfg.labels.values()),
+        catalog=ds.catalog if is_search else None,
+        require_query_text=is_search,
+        require_catalog=is_search,
+    )
+    request_splits = assign_splits(
+        ds.requests,
+        seed=seed,
+        train_fraction=split_cfg.train_fraction,
+        validation_fraction=split_cfg.validation_fraction,
+        test_fraction=split_cfg.test_fraction,
+        group_column="query_text" if is_search else None,
+        debug=cfg.general.debug,
+        debug_fraction=split_cfg.debug_fraction,
+    )
+    candidates = attach_split(ds.candidates, request_splits)
+    judgments = attach_split(ds.judgments, request_splits)
+
+    ks = list(cfg.metrics.ks)
+    min_label = cfg.metrics.min_label
+    full_names = list(cfg.metrics.protocols.get("full_catalog", []))
+    judged_names = list(cfg.metrics.protocols.get("judged_pool", []))
+
+    rows = []
+    for split_name in ("train", "validation", "test"):
+        ids = request_splits.filter(pl.col("split") == split_name)[
+            "request_id"
+        ].to_list()
+        if not ids:
+            continue
+        split_candidates = candidates.filter(pl.col("split") == split_name).select(
+            ["request_id", "item_id", "score"]
+        )
+        split_judgments = judgments.filter(pl.col("split") == split_name).select(
+            ["request_id", "item_id", "label"]
+        )
+        pool_keys = split_judgments.select(["request_id", "item_id"])
+        for baseline_name in ("constant", "random"):
+            full_preds = make_baseline(baseline_name, split_candidates, seed=seed)
+            pool_preds = make_baseline(baseline_name, pool_keys, seed=seed)
+            for k in ks:
+                merged: dict[str, float | None] = {}
+                if full_names:
+                    full = evaluate_protocol(
+                        "full_catalog",
+                        ids,
+                        full_preds,
+                        split_judgments,
+                        k=k,
+                        min_label=min_label,
+                        metrics=full_names,
+                    )
+                    merged.update({name: res.value for name, res in full.items()})
+                if judged_names:
+                    judged = evaluate_protocol(
+                        "judged_pool",
+                        ids,
+                        pool_preds,
+                        split_judgments,
+                        k=k,
+                        min_label=min_label,
+                        metrics=judged_names,
+                    )
+                    merged.update({name: res.value for name, res in judged.items()})
+                rows.append(
+                    {
+                        "split": split_name,
+                        "baseline": baseline_name,
+                        "k": k,
+                        "metrics": merged,
+                    }
+                )
+    return rows
+
+
 def main() -> None:
     """Прочитать конфиг, провалидировать, установить seed и напечатать сводку."""
     cfg = load_config()
@@ -237,6 +389,17 @@ def main() -> None:
             "example empty output with positive judgment: "
             f"request_id={example['request_id']} split={example['split']} "
             f"positive_items={example['positive_items']}"
+        )
+
+    print("baseline summary:")
+    for row in run_baselines(cfg):
+        parts = []
+        for name, value in row["metrics"].items():
+            text = "null" if value is None else f"{value:.4f}"
+            parts.append(f"{name}={text}")
+        print(
+            f"  {row['split']} | {row['baseline']} | k={row['k']} | "
+            + " ".join(parts)
         )
 
 

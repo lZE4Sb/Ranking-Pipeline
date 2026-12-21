@@ -30,6 +30,13 @@ VALID_DATA_YAML = (
     "    validation_fraction: 0.2\n"
     "    test_fraction: 0.2\n"
     "    debug_fraction: 0.1\n"
+    "metrics:\n"
+    "  ks: [2, 10]\n"
+    "  min_label: 1\n"
+    "  names: [recall, mrr, judged, ndcg]\n"
+    "  protocols:\n"
+    "    judged_pool: [ndcg]\n"
+    "    full_catalog: [recall, mrr, judged]\n"
 )
 
 
