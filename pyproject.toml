@@ -1,0 +1,19 @@
+[project]
+name = "ranking-pipeline"
+version = "0.1.0"
+description = "Ranking pipeline: reproducibly compare candidate selection and ranking approaches."
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "numpy",
+    "omegaconf",
+    "catboost",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

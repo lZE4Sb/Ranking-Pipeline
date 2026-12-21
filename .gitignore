@@ -1,0 +1,10 @@
+.venv/
+.env
+__pycache__/
+.pytest_cache/
+catboost_info/
+/data/
+/outputs/
+/mlruns/
+/mlartifacts/
+/mlflow.db

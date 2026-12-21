@@ -1,0 +1,9 @@
+name: ranking_env
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - omegaconf
+  - catboost
+  - pytest
