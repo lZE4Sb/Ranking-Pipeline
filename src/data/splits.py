@@ -1,4 +1,4 @@
-"""Deterministic request-level splits that preserve groups."""
+"""Детерминированные разбиения на уровне запросов с сохранением групп."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ def assign_splits(
     debug: bool = False,
     debug_fraction: float = 0.1,
 ) -> pl.DataFrame:
-    """Assign every request to train/validation/test, keeping groups together."""
+    """Назначить каждый запрос в train/validation/test, не разрывая группы."""
     if REQUEST_ID not in requests.columns:
         raise ValueError("requests: missing required column 'request_id'")
     if requests[REQUEST_ID].n_unique() != requests.height:
@@ -115,7 +115,7 @@ def assign_splits(
 
 
 def attach_split(table: pl.DataFrame, request_splits: pl.DataFrame) -> pl.DataFrame:
-    """Propagate ``request_id -> split`` to a table; drops requests not in the split."""
+    """Присоединить ``request_id -> split`` к таблице; запросы вне split отбрасываются."""
     if REQUEST_ID not in table.columns:
         raise ValueError("table: missing required column 'request_id'")
     if SPLIT in table.columns:

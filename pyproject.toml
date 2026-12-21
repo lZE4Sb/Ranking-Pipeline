@@ -1,7 +1,7 @@
 [project]
 name = "ranking-pipeline"
 version = "0.1.0"
-description = "Ranking pipeline: reproducibly compare candidate selection and ranking approaches."
+description = "Пайплайн ранжирования: воспроизводимое сравнение способов отбора кандидатов и ранжирования."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [

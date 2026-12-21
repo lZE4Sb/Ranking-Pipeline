@@ -1,4 +1,4 @@
-"""Split checks: determinism, group integrity, debug mode and propagation."""
+"""Проверки разбиений: детерминизм, целостность групп, debug и распространение."""
 
 import polars as pl
 import pytest
@@ -55,8 +55,8 @@ def test_duplicate_phrases_are_grouped_together():
 
 
 def test_debug_keeps_whole_groups_and_at_least_one_per_split():
-    # 15 phrases x 3 requests -> validation/test have 3 groups each,
-    # so 10% would round to 0 groups without the floor of 1.
+    # 15 фраз x 3 запроса -> в validation/test по 3 группы,
+    # поэтому 10% округлились бы в 0 групп без нижней границы 1.
     requests = _write_groups(n_groups=15, repeats=3)
     normal = assign_splits(requests, seed=42)
     debug = assign_splits(requests, seed=42, debug=True, debug_fraction=0.1)
@@ -64,7 +64,7 @@ def test_debug_keeps_whole_groups_and_at_least_one_per_split():
     assert debug.height < normal.height
     assert debug["request_id"].n_unique() == debug.height
 
-    # debug is a subset of the same assignment with matching splits
+    # debug — подмножество того же разбиения с совпадающими сплитами
     joined = debug.join(normal, on="request_id", suffix="_normal")
     assert (joined["split"] == joined["split_normal"]).all()
 
@@ -73,11 +73,11 @@ def test_debug_keeps_whole_groups_and_at_least_one_per_split():
         part = merged.filter(pl.col("split") == split)
         assert part.height > 0
         assert part["query_text"].n_unique() >= 1
-        # every phrase in this split appears with all 3 of its requests
+        # каждая фраза в этом сплите представлена всеми 3 своими запросами
         counts = part.group_by("query_text").len()
         assert set(counts["len"].to_list()) == {3}
 
-    # no group was cut: each kept phrase has all repeats present
+    # ни одна группа не обрезана: у каждой оставленной фразы есть все повторы
     all_counts = requests.join(debug, on="request_id").group_by("query_text").len()
     assert set(all_counts["len"].to_list()) == {3}
 
@@ -119,14 +119,14 @@ def test_empty_output_and_missed_positive_preserved():
     candidates = attach_split(ds.candidates, splits)
     judgments = attach_split(ds.judgments, splits)
 
-    # r3 has no candidates but has a positive judgment outside candidates
+    # у r3 нет кандидатов, но есть положительная оценка вне кандидатов
     assert splits.filter(pl.col("request_id") == "r3").height == 1
     assert candidates.filter(pl.col("request_id") == "r3").height == 0
     r3_judgments = judgments.filter(pl.col("request_id") == "r3")
     assert r3_judgments["label"].to_list() == [2]
     assert r3_judgments["item_id"].to_list() == ["i10"]
 
-    # missed positive pair is not in candidates
+    # пропущенная положительная пара отсутствует среди кандидатов
     candidate_pairs = set(
         candidates.select(["request_id", "item_id"]).iter_rows()
     )

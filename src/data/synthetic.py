@@ -1,4 +1,4 @@
-"""Deterministic synthetic ranking fixtures covering contract edge cases."""
+"""Детерминированные синтетические фикстуры ранжирования с edge-cases."""
 
 from __future__ import annotations
 
@@ -21,12 +21,12 @@ class SyntheticDataset:
 
 
 def make_synthetic_dataset(seed: int = 42) -> SyntheticDataset:
-    """Build a small search dataset with all contract edge cases.
+    """Собрать маленький поисковый датасет со всеми краевыми случаями контрактов.
 
-    Includes: a group with distinct labels, a request without candidates that
-    has a positive judgment, a missed relevant item, a candidate without a
-    judgment, a group with only zero labels, a repeated search phrase, and an
-    item reused across groups.
+    Включает: группу с разными метками, запрос без кандидатов с положительной
+    оценкой, пропущенный релевантный товар, кандидата без оценки, группу только
+    с нулевыми оценками, повтор поисковой фразы и товар, переиспользуемый в
+    разных группах.
     """
     rng = np.random.default_rng(seed)
     labels = dict(DEFAULT_LABELS)
@@ -81,15 +81,15 @@ def make_synthetic_dataset(seed: int = 42) -> SyntheticDataset:
         ("r1", "i3", labels["Exact"]),
         ("r2", "i4", labels["Exact"]),
         ("r2", "i5", labels["Irrelevant"]),
-        # r3 has no candidates, but a positive judgment exists outside them.
+        # у r3 нет кандидатов, но есть положительная оценка вне их.
         ("r3", "i10", labels["Exact"]),
-        # r4: group with only zero labels.
+        # r4: группа только с нулевыми оценками.
         ("r4", "i6", labels["Irrelevant"]),
         ("r4", "i7", labels["Irrelevant"]),
-        # r5: i9 is an unjudged candidate; i1 is reused from r1.
+        # r5: i9 — кандидат без оценки; i1 переиспользуется из r1.
         ("r5", "i1", labels["Partial"]),
         ("r5", "i8", labels["Exact"]),
-        # r6: i10 is a missed relevant item (judged outside candidates).
+        # r6: i10 — пропущенный релевантный товар (оценка вне кандидатов).
         ("r6", "i9", labels["Irrelevant"]),
         ("r6", "i10", labels["Exact"]),
     ]
@@ -111,7 +111,7 @@ def make_synthetic_dataset(seed: int = 42) -> SyntheticDataset:
 
 
 def make_synthetic_vectors(seed: int = 42, n_items: int = 5, dim: int = 4) -> pl.DataFrame:
-    """Small prepared-vectors table with deterministic finite values."""
+    """Небольшая таблица подготовленных векторов с детерминированными значениями."""
     rng = np.random.default_rng(seed)
     values = rng.normal(size=(n_items, dim)).round(6)
     return pl.DataFrame(
@@ -123,7 +123,7 @@ def make_synthetic_vectors(seed: int = 42, n_items: int = 5, dim: int = 4) -> pl
 
 
 def make_history_fixture() -> tuple[pl.DataFrame, datetime]:
-    """History with events before, exactly at, and after ``as_of``."""
+    """История с событиями до, ровно в момент и после ``as_of``."""
     as_of = datetime(2024, 1, 10, 12, 0, 0)
     events = pl.DataFrame(
         {

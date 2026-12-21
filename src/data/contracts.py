@@ -1,11 +1,11 @@
-"""Data contracts for ranking tables.
+"""Контракты данных для таблиц ранжирования.
 
-Expected tables:
-- requests: ``request_id`` (+ ``query_text`` for search tasks)
-- catalog: ``item_id``, ``title`` (may be omitted in provided-candidates mode)
-- candidates: ``request_id``, ``item_id`` (+ optional numeric features)
+Ожидаемые таблицы:
+- requests: ``request_id`` (+ ``query_text`` для задачи поиска)
+- catalog: ``item_id``, ``title`` (можно не передавать в режиме provided)
+- candidates: ``request_id``, ``item_id`` (+ опциональные численные признаки)
 - judgments: ``request_id``, ``item_id``, ``label``
-- events: ``user_id``, ``item_id``, ``event_type``, ``ts`` (history)
+- events: ``user_id``, ``item_id``, ``event_type``, ``ts`` (история)
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def split_labeled_table(
     feature_cols: list[str] | None = None,
     label_col: str = LABEL,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Split an external labeled LTR table into candidates and judgments."""
+    """Разделить внешнюю размеченную LTR-таблицу на кандидатов и разметку."""
     _require_columns(table, [REQUEST_ID, ITEM_ID, label_col], "labeled table")
     if feature_cols is None:
         feature_cols = [
@@ -154,7 +154,7 @@ def validate_events(events: pl.DataFrame) -> None:
 
 
 def filter_history(events: pl.DataFrame, as_of) -> pl.DataFrame:
-    """Return events strictly before ``as_of`` (events at/after it are excluded)."""
+    """Вернуть события строго до ``as_of`` (события на и после отсечки исключены)."""
     validate_events(events)
     return events.filter(pl.col("ts") < pl.lit(as_of))
 
@@ -166,7 +166,7 @@ def validate_vectors(
     vector_column: str = "vector",
     dim: int | None = None,
 ) -> None:
-    """Validate prepared vectors: unique string IDs, consistent dimension, finite values."""
+    """Проверить векторы: уникальные строковые ID, единая размерность, конечность."""
     _require_columns(vectors, [id_column, vector_column], "vectors")
     _require_string(vectors, id_column, "vectors")
     _require_no_nulls(vectors, [id_column, vector_column], "vectors")
@@ -201,7 +201,7 @@ def validate_dataset(
     require_query_text: bool = False,
     require_catalog: bool = False,
 ) -> None:
-    """Validate all tables and the relationships between them."""
+    """Проверить все таблицы и связи между ними."""
     if require_catalog and catalog is None:
         raise ValueError("catalog is required for this task")
     validate_requests(requests, require_query_text=require_query_text)

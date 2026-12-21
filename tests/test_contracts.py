@@ -1,4 +1,4 @@
-"""Contract checks for ranking tables and synthetic fixtures."""
+"""Проверки контрактов таблиц ранжирования и синтетических фикстур."""
 
 from datetime import datetime
 
@@ -39,7 +39,7 @@ def _validate(ds, **overrides):
 def test_synthetic_dataset_valid_and_has_edge_cases(ds):
     _validate(ds)
 
-    # request without candidates and a positive judgment outside candidates
+    # запрос без кандидатов и положительная оценка вне кандидатов
     empty_requests = set(ds.requests["request_id"].to_list()) - set(
         ds.candidates["request_id"].to_list()
     )
@@ -50,15 +50,15 @@ def test_synthetic_dataset_valid_and_has_edge_cases(ds):
     candidate_pairs = set(ds.candidates.select(["request_id", "item_id"]).rows())
     assert ("r3", "i10") in positives - candidate_pairs
 
-    # candidate without judgment
+    # кандидат без оценки
     judgment_pairs = set(ds.judgments.select(["request_id", "item_id"]).rows())
     assert ("r5", "i9") in candidate_pairs - judgment_pairs
 
-    # group with only zero labels
+    # группа только с нулевыми оценками
     r4_labels = ds.judgments.filter(pl.col("request_id") == "r4")["label"].to_list()
     assert r4_labels and all(label == 0 for label in r4_labels)
 
-    # repeated search phrase across requests
+    # повтор поисковой фразы в разных запросах
     phrase_counts = ds.requests.group_by("query_text").len()
     assert phrase_counts.filter(pl.col("len") > 1).height >= 1
 

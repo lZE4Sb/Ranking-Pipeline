@@ -1,4 +1,4 @@
-"""Reproducibility helpers."""
+"""Помощники воспроизводимости."""
 
 import random
 
@@ -6,10 +6,10 @@ import numpy as np
 
 
 def seed_everything(seed: int) -> None:
-    """Seed the global ``random`` and ``numpy.random`` RNGs.
+    """Задать seed глобальным генераторам ``random`` и ``numpy.random``.
 
-    ``numpy.random.default_rng`` instances are independent of the global
-    ``numpy.random`` state; pass ``seed`` explicitly when creating them.
+    Объекты ``numpy.random.default_rng`` не зависят от глобального состояния
+    ``numpy.random`` — передавайте seed им явно при создании.
     """
     random.seed(seed)
     np.random.seed(seed)

@@ -1,4 +1,4 @@
-"""Data contracts, synthetic fixtures and request splits."""
+"""Контракты данных, синтетические фикстуры и разбиения запросов."""
 
 from src.data.contracts import (
     filter_history,

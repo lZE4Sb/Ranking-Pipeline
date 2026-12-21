@@ -1,4 +1,4 @@
-"""Entry point: load/validate config, seed RNGs, run a synthetic summary."""
+"""Точка входа: загрузка и валидация конфига, установка seed, сводка по синтетике."""
 
 import sys
 from pathlib import Path
@@ -102,7 +102,7 @@ def _validate_data(root: DictConfig) -> None:
 
 
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
-    """Load and validate a YAML config (shared with tests)."""
+    """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
     if not isinstance(cfg, DictConfig):
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
@@ -112,7 +112,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
 
 
 def run_synthetic(cfg: DictConfig) -> dict:
-    """Build, validate and split the synthetic dataset; return a per-split summary."""
+    """Собрать, провалидировать и разбить синтетику; вернуть сводку по сплитам."""
     seed = cfg.general.seed
     debug = cfg.general.debug
     data_cfg = cfg.data
@@ -193,7 +193,7 @@ def run_synthetic(cfg: DictConfig) -> dict:
 
 
 def main() -> None:
-    """Read config, validate it, seed and print the synthetic split summary."""
+    """Прочитать конфиг, провалидировать, установить seed и напечатать сводку."""
     cfg = load_config()
     seed = cfg.general.seed
     debug = cfg.general.debug

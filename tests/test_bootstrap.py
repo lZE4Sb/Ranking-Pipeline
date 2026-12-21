@@ -1,4 +1,4 @@
-"""Bootstrap checks: config, seeding and grouped CatBoost training on CPU."""
+"""Проверки загрузки: конфиг, seed и групповое обучение CatBoost на CPU."""
 
 import random
 
@@ -11,7 +11,7 @@ from src.env import seed_everything
 
 
 def test_real_config():
-    """The real config.yaml loads and its parameters have the expected types."""
+    """Настоящий config.yaml загружается, параметры имеют ожидаемые типы."""
     cfg = load_config()
     assert type(cfg.general.seed) is int
     assert type(cfg.general.debug) is bool
@@ -44,14 +44,6 @@ def test_config_accepts_valid_seed(tmp_path, seed):
     assert cfg.general.seed == seed
 
 
-def test_config_rejects_bad_split_fractions(tmp_path):
-    bad = VALID_DATA_YAML.replace("test_fraction: 0.2", "test_fraction: 0.5")
-    path = tmp_path / "config.yaml"
-    path.write_text("general:\n  seed: 42\n  debug: false\n" + bad, encoding="utf-8")
-    with pytest.raises(ValueError, match="sum to 1"):
-        load_config(path)
-
-
 @pytest.mark.parametrize(
     "yaml_text, exc, field",
     [
@@ -71,8 +63,16 @@ def test_config_rejects_invalid_values(tmp_path, yaml_text, exc, field):
     assert field in str(excinfo.value)
 
 
+def test_config_rejects_bad_split_fractions(tmp_path):
+    bad = VALID_DATA_YAML.replace("test_fraction: 0.2", "test_fraction: 0.5")
+    path = tmp_path / "config.yaml"
+    path.write_text("general:\n  seed: 42\n  debug: false\n" + bad, encoding="utf-8")
+    with pytest.raises(ValueError, match="sum to 1"):
+        load_config(path)
+
+
 def test_seed():
-    """The same seed reproduces Python and NumPy sequences."""
+    """Одинаковый seed воспроизводит последовательности Python и NumPy."""
     seed_everything(42)
     py_first = [random.random() for _ in range(10)]
     seed_everything(42)
@@ -85,7 +85,7 @@ def test_seed():
 
 
 def test_catboost_ranker_cpu():
-    """Grouped CatBoostRanker trains on CPU and is reproducible per seed."""
+    """Групповой CatBoostRanker обучается на CPU и воспроизводим по seed."""
     seed = load_config().general.seed
     X = [[0.1, 1], [0.5, 0], [0.9, 1], [0.8, 0], [0.2, 1], [0.6, 1]]
     y = [0, 1, 2, 2, 0, 1]
