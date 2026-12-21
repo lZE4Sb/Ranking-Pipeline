@@ -1,0 +1,125 @@
+"""Deterministic request-level splits that preserve groups."""
+
+from __future__ import annotations
+
+import numpy as np
+import polars as pl
+
+REQUEST_ID = "request_id"
+GROUP_KEY = "group_key"
+SPLIT = "split"
+
+SPLIT_NAMES = ("train", "validation", "test")
+
+
+def _group_keys(requests: pl.DataFrame, group_column: str | None) -> pl.DataFrame:
+    if group_column is not None and group_column in requests.columns:
+        normalized = (
+            requests[group_column].cast(pl.String).str.strip_chars().str.to_lowercase()
+        )
+        missing = normalized.is_null() | (normalized == "")
+        key = pl.when(missing).then(requests[REQUEST_ID]).otherwise(normalized)
+        return requests.select(REQUEST_ID, key.alias(GROUP_KEY))
+    return requests.select(
+        pl.col(REQUEST_ID).alias(REQUEST_ID), pl.col(REQUEST_ID).alias(GROUP_KEY)
+    )
+
+
+def _allocate_counts(n: int, fractions: dict[str, float]) -> dict[str, int]:
+    active = [name for name in SPLIT_NAMES if fractions[name] > 0]
+    counts = {name: 0 for name in SPLIT_NAMES}
+    remaining = n
+    for pos, name in enumerate(active):
+        if pos == len(active) - 1:
+            counts[name] = remaining
+        else:
+            later = len(active) - pos - 1
+            count = max(1, round(n * fractions[name]))
+            count = min(count, remaining - later)
+            counts[name] = count
+            remaining -= count
+    return counts
+
+
+def assign_splits(
+    requests: pl.DataFrame,
+    *,
+    seed: int,
+    train_fraction: float = 0.6,
+    validation_fraction: float = 0.2,
+    test_fraction: float = 0.2,
+    group_column: str | None = "query_text",
+    debug: bool = False,
+    debug_fraction: float = 0.1,
+) -> pl.DataFrame:
+    """Assign every request to train/validation/test, keeping groups together."""
+    if REQUEST_ID not in requests.columns:
+        raise ValueError("requests: missing required column 'request_id'")
+    if requests[REQUEST_ID].n_unique() != requests.height:
+        raise ValueError("requests.request_id must be unique")
+    if not 0 < debug_fraction <= 1:
+        raise ValueError(f"debug_fraction must be in (0, 1], got {debug_fraction}")
+
+    fractions = {
+        "train": float(train_fraction),
+        "validation": float(validation_fraction),
+        "test": float(test_fraction),
+    }
+    if any(f < 0 for f in fractions.values()):
+        raise ValueError("split fractions must be non-negative")
+    if abs(sum(fractions.values()) - 1.0) > 1e-6:
+        raise ValueError(f"split fractions must sum to 1, got {sum(fractions.values())}")
+
+    keyed = _group_keys(requests, group_column)
+    keys = sorted(keyed[GROUP_KEY].unique().to_list())
+    n_groups = len(keys)
+    n_active = sum(1 for f in fractions.values() if f > 0)
+    if n_groups < n_active:
+        raise ValueError(
+            f"not enough groups for the requested split: {n_groups} groups, "
+            f"need at least {n_active}"
+        )
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(n_groups)
+    shuffled_keys = [keys[i] for i in order]
+
+    counts = _allocate_counts(n_groups, fractions)
+    split_column = (
+        ["train"] * counts["train"]
+        + ["validation"] * counts["validation"]
+        + ["test"] * counts["test"]
+    )
+    key_split = pl.DataFrame({GROUP_KEY: shuffled_keys, SPLIT: split_column})
+    result = keyed.join(key_split, on=GROUP_KEY, how="left").select([REQUEST_ID, SPLIT])
+
+    if debug:
+        merged = keyed.join(result, on=REQUEST_ID, how="left")
+        debug_rng = np.random.default_rng(seed + 1)
+        kept_keys: list[str] = []
+        for name in SPLIT_NAMES:
+            groups = sorted(
+                merged.filter(pl.col(SPLIT) == name)[GROUP_KEY].unique().to_list()
+            )
+            if not groups:
+                continue
+            keep = min(len(groups), max(1, round(len(groups) * debug_fraction)))
+            order = debug_rng.permutation(len(groups))
+            kept_keys.extend(groups[i] for i in order[:keep])
+        kept = set(kept_keys)
+        result = merged.filter(pl.col(GROUP_KEY).is_in(sorted(kept))).select(
+            [REQUEST_ID, SPLIT]
+        )
+
+    return result
+
+
+def attach_split(table: pl.DataFrame, request_splits: pl.DataFrame) -> pl.DataFrame:
+    """Propagate ``request_id -> split`` to a table; drops requests not in the split."""
+    if REQUEST_ID not in table.columns:
+        raise ValueError("table: missing required column 'request_id'")
+    if SPLIT in table.columns:
+        raise ValueError("table already contains a split column")
+    if request_splits[REQUEST_ID].n_unique() != request_splits.height:
+        raise ValueError("request_splits.request_id must be unique")
+    return table.join(request_splits, on=REQUEST_ID, how="inner")

@@ -17,12 +17,39 @@ def test_real_config():
     assert type(cfg.general.debug) is bool
 
 
+VALID_DATA_YAML = (
+    "data:\n"
+    "  adapter: synthetic\n"
+    "  task: search\n"
+    "  labels:\n"
+    "    Irrelevant: 0\n"
+    "    Partial: 1\n"
+    "    Exact: 2\n"
+    "  split:\n"
+    "    train_fraction: 0.6\n"
+    "    validation_fraction: 0.2\n"
+    "    test_fraction: 0.2\n"
+    "    debug_fraction: 0.1\n"
+)
+
+
 @pytest.mark.parametrize("seed", [0, 4294967295])
 def test_config_accepts_valid_seed(tmp_path, seed):
     path = tmp_path / "config.yaml"
-    path.write_text(f"general:\n  seed: {seed}\n  debug: false\n", encoding="utf-8")
+    path.write_text(
+        f"general:\n  seed: {seed}\n  debug: false\n" + VALID_DATA_YAML,
+        encoding="utf-8",
+    )
     cfg = load_config(path)
     assert cfg.general.seed == seed
+
+
+def test_config_rejects_bad_split_fractions(tmp_path):
+    bad = VALID_DATA_YAML.replace("test_fraction: 0.2", "test_fraction: 0.5")
+    path = tmp_path / "config.yaml"
+    path.write_text("general:\n  seed: 42\n  debug: false\n" + bad, encoding="utf-8")
+    with pytest.raises(ValueError, match="sum to 1"):
+        load_config(path)
 
 
 @pytest.mark.parametrize(
