@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import polars as pl
 
@@ -13,16 +15,23 @@ SPLIT_NAMES = ("train", "validation", "test")
 
 
 def _group_keys(requests: pl.DataFrame, group_column: str | None) -> pl.DataFrame:
-    if group_column is not None and group_column in requests.columns:
-        normalized = (
-            requests[group_column].cast(pl.String).str.strip_chars().str.to_lowercase()
+    if group_column is None:
+        return requests.select(
+            pl.col(REQUEST_ID).alias(REQUEST_ID),
+            pl.col(REQUEST_ID).alias(GROUP_KEY),
         )
-        missing = normalized.is_null() | (normalized == "")
-        key = pl.when(missing).then(requests[REQUEST_ID]).otherwise(normalized)
-        return requests.select(REQUEST_ID, key.alias(GROUP_KEY))
-    return requests.select(
-        pl.col(REQUEST_ID).alias(REQUEST_ID), pl.col(REQUEST_ID).alias(GROUP_KEY)
-    )
+    if group_column not in requests.columns:
+        raise ValueError(f"requests: missing group column '{group_column}'")
+    dtype = requests.schema[group_column]
+    if dtype != pl.String:
+        raise TypeError(f"requests.{group_column} must be String, got {dtype}")
+    values = requests[group_column]
+    if values.null_count() > 0:
+        raise ValueError(f"requests.{group_column} contains nulls")
+    normalized = values.str.strip_chars().str.to_lowercase()
+    if (normalized == "").any():
+        raise ValueError(f"requests.{group_column} contains blank values")
+    return requests.select(REQUEST_ID, normalized.alias(GROUP_KEY))
 
 
 def _allocate_counts(n: int, fractions: dict[str, float]) -> dict[str, int]:
@@ -57,7 +66,7 @@ def assign_splits(
         raise ValueError("requests: missing required column 'request_id'")
     if requests[REQUEST_ID].n_unique() != requests.height:
         raise ValueError("requests.request_id must be unique")
-    if not 0 < debug_fraction <= 1:
+    if not math.isfinite(debug_fraction) or not 0 < debug_fraction <= 1:
         raise ValueError(f"debug_fraction must be in (0, 1], got {debug_fraction}")
 
     fractions = {
@@ -65,6 +74,8 @@ def assign_splits(
         "validation": float(validation_fraction),
         "test": float(test_fraction),
     }
+    if any(not math.isfinite(f) for f in fractions.values()):
+        raise ValueError("split fractions must be finite")
     if any(f < 0 for f in fractions.values()):
         raise ValueError("split fractions must be non-negative")
     if abs(sum(fractions.values()) - 1.0) > 1e-6:

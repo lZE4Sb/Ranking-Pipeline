@@ -7,6 +7,7 @@ import polars as pl
 from omegaconf import DictConfig, OmegaConf
 
 from src.data import (
+    DEFAULT_LABELS,
     assign_splits,
     attach_split,
     make_synthetic_dataset,
@@ -60,6 +61,13 @@ def _validate_data(root: DictConfig) -> None:
     task = _field(data, "data.task")
     if type(task) is not str or task not in VALID_TASKS:
         raise ValueError(f"data.task must be one of {sorted(VALID_TASKS)}, got {task!r}")
+
+    supported = {("synthetic", "search")}
+    if (adapter, task) not in supported:
+        raise NotImplementedError(
+            f"adapter/task combination {adapter!r}/{task!r} is not implemented; "
+            f"supported: {sorted(supported)}"
+        )
 
     labels = _field(data, "data.labels")
     if not isinstance(labels, DictConfig) or len(labels) == 0:
@@ -118,6 +126,16 @@ def run_synthetic(cfg: DictConfig) -> dict:
     data_cfg = cfg.data
     task = data_cfg.task
     split_cfg = data_cfg.split
+
+    if data_cfg.adapter != "synthetic" or task != "search":
+        raise NotImplementedError(
+            f"adapter/task combination {data_cfg.adapter!r}/{task!r} is not implemented"
+        )
+    labels = {str(name): data_cfg.labels[name] for name in data_cfg.labels}
+    if labels != DEFAULT_LABELS:
+        raise ValueError(
+            f"synthetic labels must match DEFAULT_LABELS {DEFAULT_LABELS}, got {labels}"
+        )
 
     ds = make_synthetic_dataset(seed=seed)
     is_search = task == "search"

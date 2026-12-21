@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime
 
 import numpy as np
 import polars as pl
@@ -76,7 +77,9 @@ def validate_requests(requests: pl.DataFrame, *, require_query_text: bool = Fals
         raise ValueError("requests.request_id must be unique")
     if require_query_text:
         _require_columns(requests, ["query_text"], "requests")
+        _require_string(requests, "query_text", "requests")
         _require_no_nulls(requests, ["query_text"], "requests")
+        _require_non_empty(requests, ["query_text"], "requests")
 
 
 def validate_catalog(catalog: pl.DataFrame, *, require_title: bool = True) -> None:
@@ -100,6 +103,7 @@ def validate_candidates(
     for col in (REQUEST_ID, ITEM_ID):
         _require_string(candidates, col, "candidates")
     _require_no_nulls(candidates, [REQUEST_ID, ITEM_ID], "candidates")
+    _require_non_empty(candidates, [REQUEST_ID, ITEM_ID], "candidates")
     if LABEL in candidates.columns:
         raise ValueError("candidates must not contain a label column")
     if candidates.select([REQUEST_ID, ITEM_ID]).n_unique() != candidates.height:
@@ -117,10 +121,19 @@ def validate_judgments(
     for col in (REQUEST_ID, ITEM_ID):
         _require_string(judgments, col, "judgments")
     _require_no_nulls(judgments, [REQUEST_ID, ITEM_ID, LABEL], "judgments")
+    _require_non_empty(judgments, [REQUEST_ID, ITEM_ID], "judgments")
+    if not judgments.schema[LABEL].is_integer():
+        raise TypeError(
+            f"judgments.{LABEL} must have an integer dtype, got {judgments.schema[LABEL]}"
+        )
     if judgments.select([REQUEST_ID, ITEM_ID]).n_unique() != judgments.height:
         raise ValueError("judgments must have unique (request_id, item_id) pairs")
-    allowed = set(allowed_labels)
-    invalid = sorted(set(judgments[LABEL].to_list()) - allowed)
+    allowed = set()
+    for value in allowed_labels:
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise TypeError(f"allowed_labels must be integers, got {value!r}")
+        allowed.add(int(value))
+    invalid = sorted(set(int(v) for v in judgments[LABEL].to_list()) - allowed)
     if invalid:
         raise ValueError(f"judgments.label contains invalid values {invalid}")
     _check_references(judgments, requests, catalog, "judgments")
@@ -132,18 +145,41 @@ def split_labeled_table(
     feature_cols: list[str] | None = None,
     label_col: str = LABEL,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Разделить внешнюю размеченную LTR-таблицу на кандидатов и разметку."""
+    """Разделить внешнюю размеченную LTR-таблицу на кандидатов и разметку.
+
+    Разметка всегда возвращается с каноническими полями ``request_id``,
+    ``item_id``, ``label``. Служебные поля и целевая колонка не могут попасть
+    в признаки кандидатов.
+    """
     _require_columns(table, [REQUEST_ID, ITEM_ID, label_col], "labeled table")
+    if label_col != LABEL and LABEL in table.columns:
+        raise ValueError(
+            f"labeled table: conflicting label columns '{LABEL}' and '{label_col}'"
+        )
+
+    reserved = {REQUEST_ID, ITEM_ID, label_col, LABEL}
     if feature_cols is None:
-        feature_cols = [
-            col for col in table.columns if col not in (REQUEST_ID, ITEM_ID, label_col)
-        ]
-    missing = [col for col in feature_cols if col not in table.columns]
-    if missing:
-        raise ValueError(f"labeled table: missing feature columns {missing}")
+        feature_cols = [col for col in table.columns if col not in reserved]
+    else:
+        feature_cols = list(feature_cols)
+        blocked = [col for col in feature_cols if col in reserved]
+        if blocked:
+            raise ValueError(f"labeled table: forbidden feature columns {blocked}")
+        missing = [col for col in feature_cols if col not in table.columns]
+        if missing:
+            raise ValueError(f"labeled table: missing feature columns {missing}")
+
     candidates = table.select([REQUEST_ID, ITEM_ID, *feature_cols])
-    judgments = table.select([REQUEST_ID, ITEM_ID, label_col])
+    judgments = table.select(
+        [REQUEST_ID, ITEM_ID, pl.col(label_col).alias(LABEL)]
+    )
     return candidates, judgments
+
+
+def _validate_ts_dtype(dtype, table: str = "events") -> None:
+    if dtype.is_integer() or isinstance(dtype, pl.Datetime):
+        return
+    raise TypeError(f"{table}.ts must be integer or Datetime, got {dtype}")
 
 
 def validate_events(events: pl.DataFrame) -> None:
@@ -151,11 +187,34 @@ def validate_events(events: pl.DataFrame) -> None:
     for col in ("user_id", "item_id", "event_type"):
         _require_string(events, col, "events")
     _require_no_nulls(events, list(EVENT_COLUMNS), "events")
+    _validate_ts_dtype(events.schema["ts"])
 
 
 def filter_history(events: pl.DataFrame, as_of) -> pl.DataFrame:
-    """Вернуть события строго до ``as_of`` (события на и после отсечки исключены)."""
+    """Вернуть события строго до ``as_of`` (события на и после отсечки исключены).
+
+    Допустимы только согласованные пары типов: целые ``ts`` и целая граница
+    либо ``Datetime`` и ``datetime`` с согласованным часовым поясом.
+    """
     validate_events(events)
+    ts_dtype = events.schema["ts"]
+
+    if ts_dtype.is_integer():
+        if type(as_of) is not int:
+            raise TypeError(
+                f"as_of must be int for integer ts, got {type(as_of).__name__}"
+            )
+    else:
+        if not isinstance(as_of, datetime):
+            raise TypeError(
+                f"as_of must be datetime for Datetime ts, got {type(as_of).__name__}"
+            )
+        if ts_dtype.time_zone is None:
+            if as_of.tzinfo is not None:
+                raise ValueError("as_of must be naive for naive Datetime ts")
+        elif as_of.tzinfo is None:
+            raise ValueError("as_of must be timezone-aware for tz-aware Datetime ts")
+
     return events.filter(pl.col("ts") < pl.lit(as_of))
 
 
