@@ -1,0 +1,31 @@
+general:
+  seed: 42
+  debug: false
+data:
+  adapter: wands
+  task: search
+  raw_dir: data/wands/raw
+  processed_dir: data/wands/processed
+  source_mode: pinned
+  labels: {Irrelevant: 0, Partial: 1, Exact: 2}
+  split:
+    train_fraction: 0.6
+    validation_fraction: 0.2
+    test_fraction: 0.2
+    debug_fraction: 0.1
+retrieval:
+  name: bm25
+  method: lucene
+  k1: 1.5
+  b: 0.75
+  k: 100
+search:
+  ranker_root: outputs/wands/ranker
+  top_k: 10
+metrics:
+  ks: [10, 100]
+  min_label: 2
+  names: [ndcg, recall, mrr, judged]
+  protocols:
+    judged_pool: [ndcg]
+    full_catalog: [recall, mrr, judged]

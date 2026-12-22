@@ -66,6 +66,18 @@ conda activate ranking_env
 переменной `RANKING_CONDA_ACTIVATE`; без неё используется
 `conda activate ranking_env` (conda должна быть в PATH).
 
+Зависимость поиска `bm25s==0.3.17` — отдельная опциональная группа `search`
+в `pyproject.toml`. Она ставится через pip и не входит в conda-снимок
+`conda-explicit-win64.txt`; после создания окружения из `environment.yml` или
+восстановления из снимка выполните:
+
+```powershell
+python -m pip install bm25s==0.3.17
+python -m pip check
+```
+
+Старые профили (синтетика, WANDS-ранжировщик) не требуют `bm25s` при импорте.
+
 ## Запуск
 
 ```powershell

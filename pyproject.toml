@@ -16,5 +16,10 @@ dev = [
     "pytest",
 ]
 
+[project.optional-dependencies]
+search = [
+    "bm25s==0.3.17",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]

@@ -9,3 +9,6 @@ dependencies:
   - omegaconf
   - catboost
   - pytest
+  - pip
+  - pip:
+      - bm25s==0.3.17
