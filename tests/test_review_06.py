@@ -5,11 +5,13 @@
 """
 from pathlib import Path
 import shutil
+import json
 
 import polars as pl
 import pytest
 
 from main import load_config, prepare_dataset, run_ranker_experiment
+from src import search
 from src.ranking import save_ranker_run
 from src.search import (
     rank_custom_candidates, run_evaluate, run_rank, run_retrieve, run_search, search_query,
@@ -146,3 +148,90 @@ def test_recall_invariance_is_checked_at_candidate_budget(case,tmp_path):
         return {r["method"]:r["value"] for r in records if r["k"]==k and r["metric"]=="recall"}
     assert recalls(100)=={"bm25":0.0,"bm25_catboost":1.0}
     assert recalls(200)=={"bm25":1.0,"bm25_catboost":1.0}
+
+
+def _snapshot(folder):
+    return {f.relative_to(folder): f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+
+
+@pytest.mark.parametrize("stage", ["rank", "evaluate"])
+def test_failed_all_preserves_last_run(case, monkeypatch, stage):
+    cfg, prepared, out = case
+    before = _snapshot(out)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("controlled failure")
+
+    monkeypatch.setattr(search, "run_" + stage, fail)
+    with pytest.raises(RuntimeError, match="controlled failure"):
+        search.run_search(cfg, prepared, stage="all", output_dir=out)
+    assert _snapshot(out) == before
+
+
+def test_reports_keep_unmanaged_files(case):
+    cfg, prepared, out = case
+    note = out / "full_catalog" / "manual-notes.txt"
+    note.write_text("manual", encoding="utf-8")
+    search.run_evaluate(cfg, prepared, out)
+    assert note.is_file() and note.read_text(encoding="utf-8") == "manual"
+
+
+def test_retrieve_does_not_replace_unmanaged_data(case, tmp_path):
+    cfg, prepared, _ = case
+    target = tmp_path / "other"
+    target.mkdir()
+    original = target / "candidates.parquet"
+    original.write_bytes(b"belongs to another project")
+    with pytest.raises(FileExistsError):
+        search.run_retrieve(cfg, prepared, target)
+    assert original.read_bytes() == b"belongs to another project"
+
+
+def test_evaluate_requires_the_published_top_k(case):
+    cfg, prepared, out = case
+    cfg.search.top_k = 5
+    before = _snapshot(out)
+    with pytest.raises(ValueError):
+        search.run_evaluate(cfg, prepared, out)
+    assert _snapshot(out) == before
+    search.run_rank(cfg, out)
+    search.run_evaluate(cfg, prepared, out)
+    meta = json.loads((out / "metadata.json").read_text(encoding="utf-8"))
+    assert meta["top_files"]["final_k"] == 5
+    assert (out / "top5_ranked.parquet").is_file()
+    assert not (out / "top10_ranked.parquet").exists()
+
+
+def test_rank_pairs_loads_only_missing_table(case, tmp_path):
+    cfg, _, _ = case
+    raw = Path(cfg.data.raw_dir)
+    only = tmp_path / "only"
+    only.mkdir()
+    (only / "product.csv").write_bytes((raw / "product.csv").read_bytes())
+    cfg.data.raw_dir = str(only)
+    cfg.data.processed_dir = str(tmp_path / "empty")
+    keys = pl.DataFrame({"request_id": ["new"], "item_id": ["p0a"]})
+    requests = pl.DataFrame({"request_id": ["new"], "query_text": ["phrase 0"]})
+    result = search.rank_new_pairs(cfg, keys, requests=requests)
+    assert result.select(keys.columns).equals(keys)
+
+
+def test_publication_error_rolls_back_every_file(case, monkeypatch):
+    cfg, prepared, out = case
+    cfg.search.top_k = 5
+    before = _snapshot(out)
+    real_replace = search.os.replace
+    failed = False
+
+    def fail_once(src, dst):
+        nonlocal failed
+        if not failed and Path(dst) == out / "metadata.json":
+            failed = True
+            raise PermissionError("controlled publication error")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(search.os, "replace", fail_once)
+    with pytest.raises(PermissionError, match="controlled publication error"):
+        search.run_search(cfg, prepared, stage="all", output_dir=out)
+    assert failed
+    assert _snapshot(out) == before

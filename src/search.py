@@ -165,7 +165,6 @@ def _read_json(path: Path) -> dict:
 
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_TOP_FILE_RE = re.compile(r"^top\d+_(bm25|ranked)\.parquet$")
 
 
 def _validate_run_id(run_id) -> str:
@@ -184,46 +183,81 @@ def _staging_dir(parent: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix=".staging-", dir=parent))
 
 
-def _publish_staging(staging: Path, output_dir: Path) -> None:
-    for src in list(staging.iterdir()):
-        dst = output_dir / src.name
-        if dst.is_dir():
-            shutil.rmtree(dst)
-        elif dst.exists():
-            dst.unlink()
-        shutil.move(str(src), str(dst))
+def _owned_files(metadata: dict) -> set[Path]:
+    """Только файлы, принадлежащие конкретной версии поискового запуска."""
+    if not metadata.get("retrieve_run_id") or not metadata.get("candidates_sha256"):
+        raise FileExistsError("Unrecognized search output. Use a new directory.")
+    names = {Path(name) for name in (
+        "config.yaml", "metadata.json", "requests.parquet",
+        "catalog_texts.parquet", "candidates.parquet",
+    )}
+    if "rank" in metadata.get("stages", []):
+        k = metadata.get("top_files", {}).get("final_k")
+        if type(k) is not int or k <= 0:
+            raise FileExistsError("Unknown top files. Use a new directory.")
+        names.update((Path("scores.parquet"), Path(f"top{k}_ranked.parquet"),
+                      Path(f"top{k}_bm25.parquet")))
+    if "evaluation" in metadata:
+        for folder in ("judged_pool", "full_catalog"):
+            for name in ("summary.json", "per_request.parquet", "stale.json"):
+                names.add(Path(folder) / name)
+        names.add(Path("full_catalog/recall_comparison.parquet"))
+    return names
+
+
+def _publish_staging(staging: Path, output_dir: Path, *, reset=False) -> None:
+    """Один писатель. Откат при ошибке замены, metadata публикуется последней."""
+    meta_path = output_dir / "metadata.json"
+    previous = set()
+    if meta_path.exists():
+        try:
+            old = _read_json(meta_path)
+        except (ValueError, UnicodeError) as exc:
+            raise FileExistsError("Unrecognized metadata. Use a new directory.") from exc
+        if not isinstance(old, dict):
+            raise FileExistsError("Unrecognized metadata. Use a new directory.")
+        if reset and old.get("custom_run"):
+            raise FileExistsError("Refusing to overwrite a custom run.")
+        previous = _owned_files(old)
+    staged = {f.relative_to(staging) for f in staging.rglob("*") if f.is_file()}
+    new = _read_json(staging / "metadata.json")
+    if reset:
+        obsolete = previous - staged
+    else:
+        obsolete = previous - _owned_files(new)
+        if "evaluate" in new["stages"]:
+            obsolete.update(p for p in previous - staged if len(p.parts) == 2)
+    order = sorted((staged | obsolete) - {Path("metadata.json")}) + [Path("metadata.json")]
+    for rel in order:
+        dst = output_dir / rel
+        if (dst.is_symlink() or dst.parent.resolve() != output_dir.resolve() / rel.parent
+                or (dst.exists() and (rel not in previous or not dst.is_file()))):
+            raise FileExistsError(f"Refusing to overwrite unmanaged output: {dst}")
+
+    backup = Path(tempfile.mkdtemp(prefix=".rollback-", dir=output_dir))
+    changed = []
+    try:
+        for rel in order:
+            dst = output_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            saved = backup / rel
+            if dst.exists():
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(dst, saved)
+            changed.append(rel)
+            if rel in staged:
+                os.replace(staging / rel, dst)
+    except BaseException:
+        # При ошибке самого отката каталог резервных файлов остаётся на диске.
+        for rel in reversed(changed):
+            if (backup / rel).exists():
+                os.replace(backup / rel, output_dir / rel)
+            else:
+                (output_dir / rel).unlink(missing_ok=True)
+        shutil.rmtree(backup, ignore_errors=True)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
     shutil.rmtree(staging, ignore_errors=True)
-
-
-def _remove_canonical_derived(output_dir: Path) -> None:
-    for name in ("scores.parquet", "top10_bm25.parquet", "top10_ranked.parquet"):
-        path = output_dir / name
-        if path.is_file():
-            path.unlink()
-    for path in output_dir.iterdir():
-        if path.is_file() and _TOP_FILE_RE.match(path.name):
-            path.unlink()
-    for directory in ("judged_pool", "full_catalog"):
-        path = output_dir / directory
-        if path.is_dir():
-            shutil.rmtree(path)
-
-
-def _mark_evaluation_stale(output_dir: Path, metadata: dict) -> bool:
-    existing_dirs = [
-        name
-        for name in ("judged_pool", "full_catalog")
-        if (output_dir / name).is_dir()
-    ]
-    if not existing_dirs:
-        return False
-    marker = {
-        "stale": True,
-        "reason": "rank updated scores; rerun evaluate",
-    }
-    for name in existing_dirs:
-        _write_json(output_dir / name / "stale.json", marker)
-    return True
 
 
 def _library_versions() -> dict:
@@ -376,11 +410,10 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         candidates.write_parquet(staging / "candidates.parquet")
         OmegaConf.save(cfg, staging / "config.yaml")
         _write_json(staging / "metadata.json", metadata)
-        _publish_staging(staging, output_dir)
+        _publish_staging(staging, output_dir, reset=True)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    _remove_canonical_derived(output_dir)
     return {
         "output_dir": output_dir,
         "metadata": metadata,
@@ -619,20 +652,22 @@ def run_rank(
             loaded=loaded,
             run_metadata_existing=True,
         )
+        if metadata.get("evaluation") is not None:
+            current = result["metadata"]
+            current["evaluation"] = dict(
+                current["evaluation"], stale=True, stale_reason="rank updated scores; rerun evaluate"
+            )
+            for folder in ("judged_pool", "full_catalog"):
+                (staging / folder).mkdir()
+                _write_json(staging / folder / "stale.json", {
+                    "stale": True, "reason": current["evaluation"]["stale_reason"]
+                })
+            _write_json(staging / "metadata.json", current)
         _publish_staging(staging, output_dir)
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
     result["output_dir"] = output_dir
-    _mark_evaluation_stale(output_dir, result["metadata"])
-    if metadata.get("evaluation") is not None:
-        updated = dict(result["metadata"])
-        evaluation = dict(updated.get("evaluation") or {})
-        evaluation["stale"] = True
-        evaluation["stale_reason"] = "rank updated scores; rerun evaluate"
-        updated["evaluation"] = evaluation
-        _write_json(output_dir / "metadata.json", updated)
-        result["metadata"] = updated
     return result
 
 
@@ -846,6 +881,8 @@ def run_evaluate(
             raise FileNotFoundError(
                 f"Для стадии evaluate не хватает {filename}; выполните retrieve и rank"
             )
+    if metadata.get("top_files", {}).get("final_k") != cfg.search.top_k:
+        raise ValueError("search.top_k differs from saved ranking. Rerun rank before evaluate.")
     if "ranker" not in metadata:
         raise ValueError("search run is not ranked; выполните rank")
 
@@ -1101,6 +1138,7 @@ def run_evaluate(
 
     metrics_payload, metrics_sha = _metrics_config_fingerprint(cfg)
     evaluation_descriptor = {
+        "final_k": int(cfg.search.top_k),
         "run_id": metadata.get("run_id"),
         "retrieve_run_id": metadata.get("retrieve_run_id"),
         "rank_run_id": metadata.get("rank_run_id"),
@@ -1211,21 +1249,28 @@ def run_search(
         else default_search_output_dir(bool(cfg.general.debug))
     )
     result: dict = {"output_dir": output_dir, "stage": stage}
-    retrieve_info = None
-    if stage in ("retrieve", "all"):
-        if prepared is None:
-            raise ValueError("stage retrieve requires prepared dataset")
-        retrieve_info = run_retrieve(cfg, prepared, output_dir)
-        result["retrieve"] = retrieve_info
-    if stage in ("rank", "all"):
+    if stage != "rank" and prepared is None:
+        raise ValueError(f"stage {stage} requires prepared dataset")
+    if stage == "all":
+        # Публикуем результат только после успешного выполнения всех трёх стадий.
+        work = _staging_dir(output_dir)
+        try:
+            result["retrieve"] = run_retrieve(cfg, prepared, work)
+            result["rank"] = run_rank(cfg, work)
+            result["evaluate"] = run_evaluate(
+                cfg, prepared, work, index=result["retrieve"]["index"]
+            )
+            _publish_staging(work, output_dir, reset=True)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        for key in ("retrieve", "rank", "evaluate"):
+            result[key]["output_dir"] = output_dir
+    elif stage == "retrieve":
+        result["retrieve"] = run_retrieve(cfg, prepared, output_dir)
+    elif stage == "rank":
         result["rank"] = run_rank(cfg, output_dir)
-    if stage in ("evaluate", "all"):
-        if prepared is None:
-            raise ValueError("stage evaluate requires prepared dataset")
-        index = retrieve_info["index"] if retrieve_info is not None else None
-        result["evaluate"] = run_evaluate(
-            cfg, prepared, output_dir, index=index
-        )
+    else:
+        result["evaluate"] = run_evaluate(cfg, prepared, output_dir)
     return result
 
 
@@ -1241,17 +1286,6 @@ def _search_text_loaders(cfg):
 def _load_catalog_from_cfg(cfg) -> pl.DataFrame:
     processed, raw, mode = _search_text_loaders(cfg)
     return load_wands_catalog(processed_dir=processed, raw_dir=raw, source_mode=mode)
-
-
-def _load_texts_from_cfg(cfg) -> tuple[pl.DataFrame, pl.DataFrame]:
-    processed, raw, mode = _search_text_loaders(cfg)
-    requests = load_wands_requests(
-        processed_dir=processed, raw_dir=raw, source_mode=mode
-    )
-    catalog = load_wands_catalog(
-        processed_dir=processed, raw_dir=raw, source_mode=mode
-    )
-    return requests, catalog
 
 
 def search_query(
@@ -1325,10 +1359,11 @@ def rank_new_pairs(
         return pl.DataFrame(
             schema={REQUEST_ID: pl.String, ITEM_ID: pl.String, "score": pl.Float64}
         )
-    if requests is None or catalog is None:
-        loaded_requests, loaded_catalog = _load_texts_from_cfg(cfg)
-        requests = loaded_requests if requests is None else requests
-        catalog = loaded_catalog if catalog is None else catalog
+    if requests is None:
+        processed, raw, mode = _search_text_loaders(cfg)
+        requests = load_wands_requests(processed_dir=processed, raw_dir=raw, source_mode=mode)
+    if catalog is None:
+        catalog = _load_catalog_from_cfg(cfg)
     features = build_features(keys.select([REQUEST_ID, ITEM_ID]), requests, catalog)
     loaded = load_ranker_run(
         Path(ranker_dir)
