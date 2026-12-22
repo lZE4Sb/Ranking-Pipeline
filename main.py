@@ -23,7 +23,18 @@ from src.data import (
     validate_dataset,
 )
 from src.env import seed_everything
+from src.features import (
+    FEATURE_COLUMNS,
+    FEATURE_SCHEMA_VERSION,
+    TOKENIZATION_SCHEME,
+    build_features,
+)
 from src.metrics import METRICS, PROTOCOL_METRICS, evaluate_protocol
+from src.ranking import (
+    fit_catboost_ranker,
+    predict_ranker,
+    prepare_training_set,
+)
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
 
@@ -219,6 +230,35 @@ def _validate_metrics(root: DictConfig) -> None:
                 )
 
 
+def _validate_model(root: DictConfig) -> None:
+    model = _section(root, "model")
+    name = _field(model, "model.name")
+    if name != "catboost_ranker":
+        raise ValueError(f"model.name must be 'catboost_ranker', got {name!r}")
+    loss = _field(model, "model.loss_function")
+    if type(loss) is not str or not loss.strip():
+        raise TypeError(f"model.loss_function must be a non-empty str, got {loss!r}")
+    for field_name in ("iterations", "depth", "thread_count"):
+        value = _field(model, f"model.{field_name}")
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"model.{field_name} must be a positive int, got {value!r}")
+    learning_rate = _field(model, "model.learning_rate")
+    if not _is_number(learning_rate) or learning_rate <= 0:
+        raise ValueError(f"model.learning_rate must be a positive number, got {learning_rate!r}")
+    random_seed = _field(model, "model.random_seed")
+    if type(random_seed) is not int:
+        raise TypeError(f"model.random_seed must be an int, got {type(random_seed).__name__}")
+    task_type = _field(model, "model.task_type")
+    if task_type != "CPU":
+        raise ValueError(f"model.task_type must be 'CPU', got {task_type!r}")
+    drop = _field(model, "model.drop_constant_train_groups")
+    if type(drop) is not bool:
+        raise TypeError(
+            "model.drop_constant_train_groups must be a bool, "
+            f"got {type(drop).__name__}"
+        )
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -227,6 +267,8 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     _validate_general(cfg)
     _validate_data(cfg)
     _validate_metrics(cfg)
+    if "model" in cfg:
+        _validate_model(cfg)
     return cfg
 
 
@@ -596,6 +638,233 @@ def run_baselines(
     return rows
 
 
+def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
+    """Обучить CatBoostRanker на train и сравнить методы на validation."""
+    _check_prepared_consistency(cfg, prepared)
+    if prepared.adapter != "wands":
+        raise NotImplementedError(
+            f"ranker experiment is not implemented for {prepared.adapter!r}"
+        )
+    if "model" not in cfg:
+        raise ValueError("model section is required for ranker experiment")
+    model_cfg = cfg.model
+    judged_metrics = list(cfg.metrics.protocols.get("judged_pool", []))
+    if not judged_metrics:
+        raise ValueError("model config requires judged_pool metrics")
+
+    requests = prepared.dataset.requests
+    catalog = prepared.dataset.catalog
+    train_frame = prepared.judgments.filter(pl.col("split") == "train")
+    val_frame = prepared.judgments.filter(pl.col("split") == "validation")
+    train_keys = train_frame.select(["request_id", "item_id"])
+    val_keys = val_frame.select(["request_id", "item_id"])
+    train_judgments = train_frame.select(["request_id", "item_id", "label"])
+    val_judgments = val_frame.select(["request_id", "item_id", "label"])
+
+    train_features = build_features(train_keys, requests, catalog)
+    val_features = build_features(val_keys, requests, catalog)
+
+    training_set = prepare_training_set(
+        train_features,
+        train_judgments,
+        feature_names=FEATURE_COLUMNS,
+        drop_constant_groups=bool(model_cfg.drop_constant_train_groups),
+    )
+    model = fit_catboost_ranker(training_set, model_cfg)
+    catboost_preds = predict_ranker(model, val_features, FEATURE_COLUMNS)
+
+    pool_keys = val_judgments.select(["request_id", "item_id"])
+    predictions_by_method = {
+        "constant": make_baseline("constant", pool_keys, seed=cfg.general.seed),
+        "random": make_baseline("random", pool_keys, seed=cfg.general.seed),
+        "coverage": make_baseline(
+            "existing", val_features, score_col="query_coverage"
+        ),
+        "catboost": catboost_preds,
+    }
+
+    val_ids = prepared.request_splits.filter(pl.col("split") == "validation")[
+        "request_id"
+    ].to_list()
+    distinct_ids = sorted(
+        val_judgments.group_by("request_id")
+        .agg(pl.col("label").n_unique().alias("n_grades"))
+        .filter(pl.col("n_grades") > 1)["request_id"]
+        .to_list()
+    )
+    ks = list(cfg.metrics.ks)
+    min_label = cfg.metrics.min_label
+
+    summary_records: list[dict] = []
+    per_request_frames: list[pl.DataFrame] = []
+    for k in ks:
+        full_results = {}
+        for method, preds in predictions_by_method.items():
+            result = evaluate_protocol(
+                "judged_pool",
+                val_ids,
+                preds,
+                val_judgments,
+                k=k,
+                min_label=min_label,
+                metrics=judged_metrics,
+            )
+            full_results[method] = result
+            for metric_res in result.values():
+                summary_records.append(
+                    {
+                        "slice": "validation_full",
+                        "method": method,
+                        "protocol": "judged_pool",
+                        "metric": metric_res.metric,
+                        "k": metric_res.k,
+                        "min_label": metric_res.min_label,
+                        "value": metric_res.value,
+                        "n_total": metric_res.n_total,
+                        "n_scored": metric_res.n_scored,
+                        "exclusions": metric_res.exclusions,
+                        "diagnostics": metric_res.diagnostics,
+                    }
+                )
+        for method, preds in predictions_by_method.items():
+            subset = preds.filter(pl.col("request_id").is_in(distinct_ids))
+            result = evaluate_protocol(
+                "judged_pool",
+                distinct_ids,
+                subset,
+                val_judgments,
+                k=k,
+                min_label=min_label,
+                metrics=judged_metrics,
+            )
+            for metric_res in result.values():
+                summary_records.append(
+                    {
+                        "slice": "validation_distinct_grades",
+                        "method": method,
+                        "protocol": "judged_pool",
+                        "metric": metric_res.metric,
+                        "k": metric_res.k,
+                        "min_label": metric_res.min_label,
+                        "value": metric_res.value,
+                        "n_total": metric_res.n_total,
+                        "n_scored": metric_res.n_scored,
+                        "exclusions": metric_res.exclusions,
+                        "diagnostics": metric_res.diagnostics,
+                    }
+                )
+
+        if "ndcg" in judged_metrics:
+            frames = []
+            for method in ("constant", "random", "coverage", "catboost"):
+                per_req = full_results[method]["ndcg"].per_request.select(
+                    ["request_id", "value"]
+                ).rename({"value": method})
+                frames.append(per_req)
+            wide = frames[0]
+            for frame in frames[1:]:
+                wide = wide.join(frame, on="request_id", how="inner")
+            wide = wide.with_columns(
+                pl.lit(k).cast(pl.Int64).alias("k"),
+                (pl.col("catboost") - pl.col("coverage")).alias(
+                    "delta_vs_coverage"
+                ),
+            ).with_columns(
+                pl.when(pl.col("delta_vs_coverage") > 1e-10)
+                .then(pl.lit("improved"))
+                .when(pl.col("delta_vs_coverage") < -1e-10)
+                .then(pl.lit("degraded"))
+                .otherwise(pl.lit("unchanged"))
+                .alias("direction")
+            )
+            wide = wide.join(
+                requests.select(["request_id", "query_text"]),
+                on="request_id",
+                how="left",
+            ).select(
+                [
+                    "k",
+                    "request_id",
+                    "query_text",
+                    "constant",
+                    "random",
+                    "coverage",
+                    "catboost",
+                    "delta_vs_coverage",
+                    "direction",
+                ]
+            )
+            per_request_frames.append(wide)
+
+    if per_request_frames:
+        per_request = pl.concat(per_request_frames, how="vertical")
+    else:
+        per_request = pl.DataFrame(
+            schema={
+                "k": pl.Int64,
+                "request_id": pl.String,
+                "query_text": pl.String,
+                "constant": pl.Float64,
+                "random": pl.Float64,
+                "coverage": pl.Float64,
+                "catboost": pl.Float64,
+                "delta_vs_coverage": pl.Float64,
+                "direction": pl.String,
+            }
+        )
+
+    comparison = {}
+    for k in ks:
+        sub = per_request.filter(pl.col("k") == k)
+        counts = {
+            row["direction"]: int(row["len"])
+            for row in sub.group_by("direction").len().to_dicts()
+        }
+        comparison[str(k)] = {
+            "improved": counts.get("improved", 0),
+            "unchanged": counts.get("unchanged", 0),
+            "degraded": counts.get("degraded", 0),
+            "threshold": 1e-10,
+        }
+
+    training_stats = {
+        "train_feature_rows": train_features.height,
+        "rows_before": training_set.rows_before,
+        "rows_after": training_set.rows_after,
+        "groups_before": training_set.groups_before,
+        "groups_after": training_set.groups_after,
+        "dropped_groups": training_set.groups_before - training_set.groups_after,
+        "validation_rows": val_features.height,
+        "validation_groups": len(val_ids),
+        "distinct_grade_validation_queries": len(distinct_ids),
+        "feature_names": list(training_set.feature_names),
+    }
+    metadata = {
+        "adapter": prepared.adapter,
+        "task": prepared.task,
+        "debug": bool(prepared.debug),
+        "split_seed": int(prepared.split_seed),
+        "split_id": prepared.split_id,
+        "model_name": str(model_cfg.name),
+        "loss_function": str(model_cfg.loss_function),
+        "random_seed": int(model_cfg.random_seed),
+        "tokenization_scheme": TOKENIZATION_SCHEME,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+    }
+    return {
+        "model": model,
+        "feature_names": list(FEATURE_COLUMNS),
+        "training_stats": training_stats,
+        "summary_records": summary_records,
+        "per_request": per_request,
+        "comparison": comparison,
+        "metadata": metadata,
+        "predictions": catboost_preds,
+        "val_features": val_features,
+        "val_ids": val_ids,
+    }
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Ranking pipeline entry point")
     parser.add_argument("--config", default="config.yaml")
@@ -644,15 +913,46 @@ def main(argv=None) -> None:
                 f"judged_pairs={counts['judged_pairs']}"
             )
 
-    print("baseline summary:")
-    for row in run_baselines(cfg, prepared):
-        value = "null" if row["value"] is None else f"{row['value']:.4f}"
+    if "model" in cfg:
+        experiment = run_ranker_experiment(cfg, prepared)
+        stats = experiment["training_stats"]
+        print("ranker training summary:")
         print(
-            f"  {row['split']} | {row['baseline']} | {row['protocol']} | "
-            f"{row['metric']}@{row['k']} | min_label={row['min_label']} | "
-            f"value={value} | n_scored={row['n_scored']}/{row['n_total']} | "
-            f"exclusions={row['exclusions']}"
+            f"  train feature rows={stats['train_feature_rows']} "
+            f"rows={stats['rows_before']}->{stats['rows_after']} "
+            f"groups={stats['groups_before']}->{stats['groups_after']} "
+            f"dropped_groups={stats['dropped_groups']}"
         )
+        print(
+            f"  validation rows={stats['validation_rows']} "
+            f"groups={stats['validation_groups']} "
+            f"distinct_grades={stats['distinct_grade_validation_queries']}"
+        )
+        print("ranker summary:")
+        for row in experiment["summary_records"]:
+            value = "null" if row["value"] is None else f"{row['value']:.8f}"
+            print(
+                f"  {row['slice']} | {row['method']} | "
+                f"{row['metric']}@{row['k']} | value={value} | "
+                f"n_scored={row['n_scored']}/{row['n_total']}"
+            )
+        print("catboost vs coverage:")
+        for k, counts in experiment["comparison"].items():
+            print(
+                f"  k={k}: improved={counts['improved']} "
+                f"unchanged={counts['unchanged']} degraded={counts['degraded']} "
+                f"(threshold={counts['threshold']})"
+            )
+    else:
+        print("baseline summary:")
+        for row in run_baselines(cfg, prepared):
+            value = "null" if row["value"] is None else f"{row['value']:.4f}"
+            print(
+                f"  {row['split']} | {row['baseline']} | {row['protocol']} | "
+                f"{row['metric']}@{row['k']} | min_label={row['min_label']} | "
+                f"value={value} | n_scored={row['n_scored']}/{row['n_total']} | "
+                f"exclusions={row['exclusions']}"
+            )
 
 
 if __name__ == "__main__":
