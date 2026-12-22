@@ -4,10 +4,11 @@
 воспроизводимая выдача, отбор решений для пилота и таблица изменений качества,
 времени и памяти относительно простого baseline.
 
-Текущее состояние — этапы 01–04: окружение, конфиг и seed, групповой
+Текущее состояние — этапы 01–05: окружение, конфиг и seed, групповой
 smoke-тест ранжировщика на CPU, контракты таблиц, синтетические фикстуры,
 разбиение запросов без разрыва групп, реестр метрик, детерминированные
-baseline-оценки и адаптер WANDS.
+baseline-оценки, адаптер WANDS, признаки пары запрос–название и обучение
+CatBoostRanker на размеченных группах.
 
 ## Требования
 
@@ -108,6 +109,20 @@ python -m main --config configs/wands.yaml --debug
 test); сводка и результаты по запросам сохраняются в `outputs/wands/`
 (для debug — `outputs/wands/debug/`). EDA: `reports/wands_eda.md`,
 эталонные числа: `reports/wands_reference.json`.
+
+Обучение первого ранжировщика (CatBoostRanker, QuerySoftMax) на WANDS:
+
+```powershell
+python -m main --config configs/wands_ranker.yaml
+python -m main --config configs/wands_ranker.yaml --debug
+```
+
+Модель обучается только на train (с исключением одноуровневых групп при
+`model.drop_constant_train_groups: true`), оценивается через `judged_pool` на
+validation; test не оценивается и не перезаписывается. Артефакты запуска
+сохраняются в `outputs/wands/ranker/full/` (debug — `outputs/wands/ranker/debug/`):
+`model.cbm`, `feature_schema.json`, `config.yaml`, `metadata.json`,
+`predictions.parquet`, `summary.json`, `per_request.parquet`.
 
 ## Конфиг (`config.yaml`)
 

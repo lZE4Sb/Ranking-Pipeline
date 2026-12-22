@@ -1,6 +1,8 @@
 """Проверки обучения и предсказания CatBoostRanker."""
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -9,13 +11,21 @@ import pytest
 from omegaconf import OmegaConf
 
 from main import load_config, prepare_dataset, run_ranker_experiment
-from src.features import FEATURE_COLUMNS, build_features
+from src.features import (
+    FEATURE_COLUMNS,
+    FEATURE_SCHEMA_VERSION,
+    TOKENIZATION_SCHEME,
+    build_features,
+)
 from src.ranking import (
     attach_labels_exact,
     extract_feature_matrix,
     fit_catboost_ranker,
+    load_ranker_run,
+    predict_loaded_ranker,
     predict_ranker,
     prepare_training_set,
+    save_ranker_run,
     validate_contiguous_groups,
 )
 
@@ -160,6 +170,128 @@ def test_fit_predict_and_feature_order_invariance():
 
     with pytest.raises(ValueError, match="non-empty"):
         extract_feature_matrix(features, [])
+
+
+def _write_tiny_wands(root: Path, n_queries: int = 6):
+    raw = root / "raw"
+    raw.mkdir(parents=True)
+    query_header = "query_id\tquery\tquery_class"
+    product_header = (
+        "product_id\tproduct_name\tproduct_class\tcategory hierarchy\t"
+        "product_description\tproduct_features\trating_count\taverage_rating\treview_count"
+    )
+    label_header = "id\tquery_id\tproduct_id\tlabel"
+    queries = [f"q{i}\tphrase {i}\tClass{i}" for i in range(n_queries)]
+    products = []
+    labels = []
+    for i in range(n_queries):
+        products.append(
+            f"p{i}a\tphrase {i} one\tClass\tCat / Sub\tdesc\tfeat\t1.0\t4.0\t1.0"
+        )
+        products.append(
+            f"p{i}b\tother title {i}\tClass\tCat / Sub\tdesc\tfeat\t1.0\t4.0\t1.0"
+        )
+        labels.append(f"a{i}\tq{i}\tp{i}a\tExact")
+        labels.append(f"b{i}\tq{i}\tp{i}b\tPartial")
+    (raw / "query.csv").write_text("\n".join([query_header, *queries]) + "\n", encoding="utf-8")
+    (raw / "product.csv").write_text(
+        "\n".join([product_header, *products]) + "\n", encoding="utf-8"
+    )
+    (raw / "label.csv").write_text("\n".join([label_header, *labels]) + "\n", encoding="utf-8")
+    return raw
+
+
+def _tiny_ranker_cfg(tmp_path: Path):
+    cfg = load_config("configs/wands_ranker.yaml")
+    cfg.data.raw_dir = str(tmp_path / "raw")
+    cfg.data.processed_dir = str(tmp_path / "processed")
+    cfg.data.source_mode = "local"
+    cfg.model.iterations = 2
+    cfg.model.depth = 2
+    cfg.model.thread_count = 1
+    return cfg
+
+
+def test_save_and_reload_ranker_artifacts_in_new_process(tmp_path):
+    root = Path(__file__).resolve().parents[1]
+    _write_tiny_wands(tmp_path)
+    cfg = _tiny_ranker_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    experiment = run_ranker_experiment(cfg, prepared)
+
+    artifact_dir = tmp_path / "artifacts"
+    save_ranker_run(experiment, cfg, artifact_dir)
+    expected_files = {
+        "model.cbm",
+        "feature_schema.json",
+        "metadata.json",
+        "config.yaml",
+        "predictions.parquet",
+        "summary.json",
+        "per_request.parquet",
+    }
+    assert expected_files <= {p.name for p in artifact_dir.iterdir()}
+
+    metadata = json.loads((artifact_dir / "metadata.json").read_text(encoding="utf-8"))
+    for key in (
+        "adapter",
+        "task",
+        "debug",
+        "split_seed",
+        "split_id",
+        "model_name",
+        "loss_function",
+        "random_seed",
+        "tokenization_scheme",
+        "feature_schema_version",
+        "library_versions",
+        "training_stats",
+    ):
+        assert key in metadata
+    assert metadata["split_id"] == prepared.split_id
+    assert metadata["tokenization_scheme"] == TOKENIZATION_SCHEME
+    assert metadata["feature_schema_version"] == FEATURE_SCHEMA_VERSION
+
+    schema = json.loads((artifact_dir / "feature_schema.json").read_text(encoding="utf-8"))
+    assert schema["feature_names"] == FEATURE_COLUMNS
+
+    saved = pl.read_parquet(artifact_dir / "predictions.parquet").sort(
+        ["request_id", "item_id"]
+    )
+    summary_payload = json.loads((artifact_dir / "summary.json").read_text(encoding="utf-8"))
+    assert set(summary_payload) == {"metadata", "training_stats", "summary", "comparison"}
+    per_request = pl.read_parquet(artifact_dir / "per_request.parquet")
+    assert {"delta_vs_coverage", "direction"} <= set(per_request.columns)
+
+    # те же пары без label в новом процессе
+    features_path = tmp_path / "validation_features.parquet"
+    experiment["val_features"].write_parquet(features_path)
+    out_path = tmp_path / "reproduced.parquet"
+    script = (
+        "import polars as pl\n"
+        "from src.ranking import load_ranker_run, predict_loaded_ranker\n"
+        f"loaded = load_ranker_run(r'{artifact_dir}')\n"
+        f"features = pl.read_parquet(r'{features_path}')\n"
+        "preds = predict_loaded_ranker(loaded, features)\n"
+        f"preds.write_parquet(r'{out_path}')\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True, cwd=root)
+    reproduced = pl.read_parquet(out_path).sort(["request_id", "item_id"])
+    assert reproduced.select(["request_id", "item_id"]).equals(
+        saved.select(["request_id", "item_id"])
+    )
+    np.testing.assert_allclose(reproduced["score"].to_numpy(), saved["score"].to_numpy())
+
+    # перестановка строк и колонок после загрузки
+    loaded = load_ranker_run(artifact_dir)
+    shuffled = experiment["val_features"].select(
+        ["item_id", *list(reversed(FEATURE_COLUMNS)), "request_id"]
+    ).reverse()
+    reordered = predict_loaded_ranker(loaded, shuffled)
+    assert reordered.equals(saved)
+
+    with pytest.raises(ValueError, match="missing required feature columns"):
+        predict_loaded_ranker(loaded, experiment["val_features"].drop("query_coverage"))
 
 
 @pytest.mark.skipif(

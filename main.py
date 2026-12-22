@@ -34,6 +34,7 @@ from src.ranking import (
     fit_catboost_ranker,
     predict_ranker,
     prepare_training_set,
+    save_ranker_run,
 )
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
@@ -943,6 +944,13 @@ def main(argv=None) -> None:
                 f"unchanged={counts['unchanged']} degraded={counts['degraded']} "
                 f"(threshold={counts['threshold']})"
             )
+        run_dir = (
+            Path("outputs/wands/ranker/debug")
+            if prepared.debug
+            else Path("outputs/wands/ranker/full")
+        )
+        save_ranker_run(experiment, cfg, run_dir)
+        print(f"ranker artifacts saved: {run_dir}")
     else:
         print("baseline summary:")
         for row in run_baselines(cfg, prepared):
