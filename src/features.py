@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import re
 
+import numpy as np
 import polars as pl
 
-FEATURE_SCHEMA_VERSION = "query_title_overlap_v1"
+FEATURE_SCHEMA_VERSION_V1 = "query_title_overlap_v1"
+FEATURE_SCHEMA_VERSION_V2 = "query_title_overlap_bm25_v2"
+FEATURE_SCHEMA_VERSION = FEATURE_SCHEMA_VERSION_V1
 TOKENIZATION_SCHEME = "lower_regex_[a-z0-9]+_v1"
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-FEATURE_COLUMNS = [
+FEATURE_COLUMNS_V1 = [
     "overlap",
     "query_coverage",
     "title_coverage",
@@ -17,7 +20,85 @@ FEATURE_COLUMNS = [
     "n_query",
     "n_title",
 ]
+FEATURE_COLUMNS_V2 = [*FEATURE_COLUMNS_V1, "bm25_score"]
+FEATURE_COLUMNS = FEATURE_COLUMNS_V1
+FEATURE_SCHEMAS = {
+    "v1": {
+        "version": FEATURE_SCHEMA_VERSION_V1,
+        "columns": tuple(FEATURE_COLUMNS_V1),
+    },
+    "v2": {
+        "version": FEATURE_SCHEMA_VERSION_V2,
+        "columns": tuple(FEATURE_COLUMNS_V2),
+    },
+}
+SCHEMA_BY_VERSION = {
+    spec["version"]: {"name": name, **spec} for name, spec in FEATURE_SCHEMAS.items()
+}
 KEYS = ["request_id", "item_id"]
+
+
+def schema_columns(schema_name_or_version: str) -> tuple[str, ...]:
+    if schema_name_or_version in FEATURE_SCHEMAS:
+        return FEATURE_SCHEMAS[schema_name_or_version]["columns"]
+    if schema_name_or_version in SCHEMA_BY_VERSION:
+        return SCHEMA_BY_VERSION[schema_name_or_version]["columns"]
+    raise ValueError(f"unknown feature schema {schema_name_or_version!r}")
+
+
+def schema_version(schema_name_or_version: str) -> str:
+    if schema_name_or_version in FEATURE_SCHEMAS:
+        return FEATURE_SCHEMAS[schema_name_or_version]["version"]
+    if schema_name_or_version in SCHEMA_BY_VERSION:
+        return schema_name_or_version
+    raise ValueError(f"unknown feature schema {schema_name_or_version!r}")
+
+
+def add_bm25_score(
+    features: pl.DataFrame, bm25_scores: pl.DataFrame
+) -> pl.DataFrame:
+    """Добавить bm25_score Float32 по точному совпадению ключей пары.
+
+    Нули в отсутствие источника не подставляются: пропущенная или лишняя
+    пара, null/NaN/Inf в score вызывают ValueError.
+    """
+    missing_features = [c for c in KEYS if c not in features.columns]
+    if missing_features:
+        raise ValueError(f"features: missing required columns {missing_features}")
+    missing_scores = [
+        c for c in (KEYS + ["score"]) if c not in bm25_scores.columns
+    ]
+    if missing_scores:
+        raise ValueError(f"bm25_scores: missing required columns {missing_scores}")
+    if features.select(KEYS).n_unique() != features.height:
+        raise ValueError("features must have unique key pairs")
+    if bm25_scores.select(KEYS).n_unique() != bm25_scores.height:
+        raise ValueError("bm25_scores must have unique key pairs")
+    if bm25_scores["score"].null_count() > 0:
+        raise ValueError("bm25_scores.score contains nulls")
+    dtype = bm25_scores.schema["score"]
+    if not dtype.is_numeric() or dtype == pl.Boolean:
+        raise TypeError(f"bm25_scores.score must be numeric, got {dtype}")
+    values = bm25_scores["score"].cast(pl.Float64).to_numpy()
+    if not np.isfinite(values).all():
+        raise ValueError("bm25_scores.score contains non-finite values")
+    f_keys = features.select(KEYS)
+    s_keys = bm25_scores.select(KEYS)
+    missing_pairs = f_keys.join(s_keys, on=KEYS, how="anti")
+    extra_pairs = s_keys.join(f_keys, on=KEYS, how="anti")
+    if missing_pairs.height or extra_pairs.height:
+        raise ValueError(
+            "v2 features require verified bm25_score for every key pair; "
+            f"missing={missing_pairs.height}, extra={extra_pairs.height}"
+        )
+    base_cols = [c for c in features.columns if c not in KEYS]
+    score_frame = bm25_scores.select(
+        [*KEYS, pl.col("score").cast(pl.Float32).alias("bm25_score")]
+    )
+    result = features.join(score_frame, on=KEYS, how="left")
+    if result.height != features.height or result["bm25_score"].null_count() > 0:
+        raise ValueError("1:1 bm25_score join failed")
+    return result.select([*KEYS, *base_cols, "bm25_score"])
 
 
 def tokenize_sequence(text: str) -> list[str]:

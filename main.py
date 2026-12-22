@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,7 @@ from src.data import (
     validate_dataset,
 )
 from src.env import seed_everything
+from src.experiments import run_feature_experiment
 from src.features import (
     FEATURE_COLUMNS,
     FEATURE_SCHEMA_VERSION,
@@ -331,6 +333,55 @@ def _validate_model(root: DictConfig) -> None:
         )
 
 
+def _validate_feature_experiment(root: DictConfig) -> None:
+    if "feature_experiment" not in root:
+        return
+    if "model" not in root:
+        raise ValueError("feature_experiment requires a model section")
+    if "retrieval" not in root:
+        raise ValueError("feature_experiment requires a retrieval section")
+    if "search" in root:
+        raise ValueError("feature_experiment cannot be combined with search profile")
+    exp = _section(root, "feature_experiment")
+    versions = _field(exp, "feature_experiment.versions")
+    if not isinstance(versions, ListConfig) or len(versions) == 0:
+        raise ValueError("feature_experiment.versions must be a non-empty list")
+    seen: set[str] = set()
+    for version in versions:
+        if type(version) is not str or version not in ("v1", "v2"):
+            raise ValueError(
+                f"feature_experiment.versions entries must be 'v1' or 'v2', got {version!r}"
+            )
+        if version in seen:
+            raise ValueError(f"feature_experiment.versions has duplicate {version!r}")
+        seen.add(version)
+    top_k = _field(exp, "feature_experiment.top_k")
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError(
+            f"feature_experiment.top_k must be a positive int, got {top_k!r}"
+        )
+    retrieval_k = int(root["retrieval"]["k"])
+    if top_k > retrieval_k:
+        raise ValueError(
+            f"feature_experiment.top_k ({top_k}) must be <= retrieval.k ({retrieval_k})"
+        )
+    output_root = _field(exp, "feature_experiment.output_root")
+    if type(output_root) is not str or not output_root.strip():
+        raise TypeError(
+            f"feature_experiment.output_root must be a non-empty str, got {output_root!r}"
+        )
+    run_id = _field(exp, "feature_experiment.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or len(run_id) > 128
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id)
+    ):
+        raise ValueError(
+            "feature_experiment.run_id must be a safe single path component"
+        )
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -343,6 +394,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     _validate_metrics(cfg)
     if "model" in cfg:
         _validate_model(cfg)
+    _validate_feature_experiment(cfg)
     return cfg
 
 
@@ -1012,6 +1064,40 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "feature_experiment" in cfg:
+        if args.stage == "rank":
+            exp_info = run_feature_experiment(cfg, None, stage="rank")
+        elif args.stage == "all":
+            prepared = prepare_dataset(cfg)
+            exp_info = run_feature_experiment(cfg, prepared, stage="all")
+        else:
+            raise ValueError(
+                "feature_experiment supports only --stage all or --stage rank"
+            )
+        print(
+            f"feature experiment stage={args.stage} output={exp_info['output_dir']}"
+        )
+        print(f"matrix_sizes: {exp_info['metadata'].get('matrix_sizes')}")
+        for version in cfg.feature_experiment.versions:
+            stats = exp_info["metadata"].get("training_stats", {}).get(version, {})
+            print(
+                f"  {version}: features={stats.get('feature_names')} "
+                f"train_rows={stats.get('rows_after')} "
+                f"train_groups={stats.get('groups_after')}"
+            )
+        print("feature comparison:")
+        for row in exp_info["records"]:
+            value = "null" if row["value"] is None else f"{row['value']:.8f}"
+            print(
+                f"  {row['protocol']} | {row['method']} | "
+                f"{row['metric']}@{row['k']} | value={value} | "
+                f"n_scored={row['n_scored']}/{row['n_total']}"
+            )
+        print("differences v2 vs v1:")
+        for key, counts in exp_info["differences"].items():
+            print(f"  {key}: {counts}")
+        return
 
     if "search" in cfg:
         if args.stage == "rank":

@@ -19,9 +19,14 @@ from omegaconf import OmegaConf
 from src.data.contracts import ITEM_ID, LABEL, REQUEST_ID
 from src.features import (
     FEATURE_COLUMNS,
+    FEATURE_COLUMNS_V1,
+    FEATURE_COLUMNS_V2,
     FEATURE_SCHEMA_VERSION,
+    FEATURE_SCHEMA_VERSION_V1,
+    SCHEMA_BY_VERSION,
     TOKENIZATION_SCHEME,
     build_features,
+    schema_columns,
 )
 
 KEYS = [REQUEST_ID, ITEM_ID]
@@ -72,6 +77,8 @@ def _validate_key_frame(frame: pl.DataFrame, name: str) -> None:
 
 def validate_feature_names(
     feature_names: list[str] | tuple[str, ...],
+    *,
+    feature_schema_version: str | None = None,
 ) -> tuple[str, ...]:
     if not isinstance(feature_names, (list, tuple)) or len(feature_names) == 0:
         raise ValueError("feature_names must be a non-empty list")
@@ -83,16 +90,29 @@ def validate_feature_names(
     forbidden = [name for name in names if name in FORBIDDEN_FEATURE_NAMES]
     if forbidden:
         raise ValueError(f"feature_names contain forbidden columns: {forbidden}")
-    unknown = [name for name in names if name not in FEATURE_COLUMNS]
+    if feature_schema_version is None:
+        allowed = tuple(dict.fromkeys([*FEATURE_COLUMNS_V1, *FEATURE_COLUMNS_V2]))
+    else:
+        allowed = schema_columns(feature_schema_version)
+    unknown = [name for name in names if name not in allowed]
     if unknown:
-        raise ValueError(f"feature_names contain columns outside v1 schema: {unknown}")
+        raise ValueError(
+            f"feature_names contain columns outside allowed schema: {unknown}"
+        )
     return tuple(names)
 
 
 def extract_feature_matrix(
-    features: pl.DataFrame, feature_names: list[str] | tuple[str, ...]
+    features: pl.DataFrame,
+    feature_names: list[str] | tuple[str, ...],
+    *,
+    feature_schema_version: str | None = None,
 ) -> np.ndarray:
-    names = list(validate_feature_names(feature_names))
+    names = list(
+        validate_feature_names(
+            feature_names, feature_schema_version=feature_schema_version
+        )
+    )
     missing = [name for name in names if name not in features.columns]
     if missing:
         raise ValueError(f"features: missing required feature columns {missing}")
@@ -303,10 +323,20 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
     model.save_model(str(model_path))
     paths["model"] = model_path
 
+    schema_version = str(
+        experiment.get("feature_schema_version", FEATURE_SCHEMA_VERSION_V1)
+    )
+    expected_columns = tuple(schema_columns(schema_version))
+    feature_names = tuple(experiment["feature_names"])
+    if feature_names != expected_columns:
+        raise ValueError(
+            "feature_names do not match registered schema "
+            f"{schema_version}: expected {expected_columns}, got {feature_names}"
+        )
     feature_schema = {
-        "feature_names": list(experiment["feature_names"]),
+        "feature_names": list(feature_names),
         "tokenization_scheme": TOKENIZATION_SCHEME,
-        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "feature_schema_version": schema_version,
     }
     feature_schema_path = output_dir / "feature_schema.json"
     feature_schema_path.write_text(
@@ -319,9 +349,9 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
     paths["config"] = config_path
 
     metadata = dict(experiment["metadata"])
-    metadata["feature_names"] = list(experiment["feature_names"])
+    metadata["feature_names"] = list(feature_names)
     metadata["tokenization_scheme"] = TOKENIZATION_SCHEME
-    metadata["feature_schema_version"] = FEATURE_SCHEMA_VERSION
+    metadata["feature_schema_version"] = schema_version
     metadata["training_stats"] = experiment["training_stats"]
     metadata["library_versions"] = {
         "python": platform.python_version(),
@@ -409,19 +439,6 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
     ):
         raise ValueError("feature_schema.json: некорректный список признаков")
 
-    model = CatBoostRanker()
-    model.load_model(str(artifact_dir / "model.cbm"))
-    model_names = tuple(getattr(model, "feature_names_", ()) or ())
-    metadata_names_raw = metadata.get("feature_names")
-    metadata_names = (
-        tuple(metadata_names_raw) if isinstance(metadata_names_raw, list) else ()
-    )
-    if metadata_names != feature_names or model_names != feature_names:
-        raise ValueError(
-            "ranker feature names mismatch: "
-            f"schema={feature_names}, metadata={metadata_names}, model={model_names}"
-        )
-
     schema_token = schema.get("tokenization_scheme")
     metadata_token = metadata.get("tokenization_scheme")
     if (
@@ -435,14 +452,30 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
         )
     schema_version = schema.get("feature_schema_version")
     metadata_version = metadata.get("feature_schema_version")
-    if (
-        schema_version != metadata_version
-        or schema_version != FEATURE_SCHEMA_VERSION
-    ):
+    if schema_version != metadata_version or schema_version not in SCHEMA_BY_VERSION:
         raise ValueError(
             "feature schema version mismatch: "
             f"schema={schema_version!r}, metadata={metadata_version!r}, "
-            f"current={FEATURE_SCHEMA_VERSION!r}"
+            f"registered={sorted(SCHEMA_BY_VERSION)}"
+        )
+    expected_names = tuple(schema_columns(schema_version))
+    if feature_names != expected_names:
+        raise ValueError(
+            "ranker feature names mismatch: names do not match registered schema "
+            f"{schema_version}: expected={expected_names}, schema={feature_names}"
+        )
+
+    model = CatBoostRanker()
+    model.load_model(str(artifact_dir / "model.cbm"))
+    model_names = tuple(getattr(model, "feature_names_", ()) or ())
+    metadata_names_raw = metadata.get("feature_names")
+    metadata_names = (
+        tuple(metadata_names_raw) if isinstance(metadata_names_raw, list) else ()
+    )
+    if metadata_names != feature_names or model_names != feature_names:
+        raise ValueError(
+            "ranker feature names mismatch: "
+            f"schema={feature_names}, metadata={metadata_names}, model={model_names}"
         )
 
     config = OmegaConf.to_container(
@@ -466,11 +499,10 @@ def predict_loaded_ranker(
             "tokenization scheme mismatch: "
             f"artifact={loaded.tokenization_scheme!r}, current={TOKENIZATION_SCHEME!r}"
         )
-    if loaded.feature_schema_version != FEATURE_SCHEMA_VERSION:
+    if loaded.feature_schema_version not in SCHEMA_BY_VERSION:
         raise ValueError(
-            "feature schema version mismatch: "
-            f"artifact={loaded.feature_schema_version!r}, "
-            f"current={FEATURE_SCHEMA_VERSION!r}"
+            "unknown feature schema version in artifact: "
+            f"{loaded.feature_schema_version!r}"
         )
     return predict_ranker(loaded.model, features, loaded.feature_names)
 

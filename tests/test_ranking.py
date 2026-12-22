@@ -148,7 +148,7 @@ def test_feature_names_guard_and_feature_value_validation():
         (["overlap", "label"], "forbidden"),
         (["request_id"], "forbidden"),
         (["split"], "forbidden"),
-        (["overlap", "bm25_score"], "outside"),
+        (["overlap", "unknown_feature"], "outside"),
     ]:
         with pytest.raises(ValueError, match=match):
             validate_feature_names(bad_names)
