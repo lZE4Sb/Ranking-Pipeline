@@ -4,11 +4,11 @@
 воспроизводимая выдача, отбор решений для пилота и таблица изменений качества,
 времени и памяти относительно простого baseline.
 
-Текущее состояние — этапы 01–05: окружение, конфиг и seed, групповой
+Текущее состояние — этапы 01–06: окружение, конфиг и seed, групповой
 smoke-тест ранжировщика на CPU, контракты таблиц, синтетические фикстуры,
 разбиение запросов без разрыва групп, реестр метрик, детерминированные
-baseline-оценки, адаптер WANDS, признаки пары запрос–название и обучение
-CatBoostRanker на размеченных группах.
+baseline-оценки, адаптер WANDS, признаки пары запрос–название, обучение
+CatBoostRanker на размеченных группах и сквозной поиск BM25 → CatBoost.
 
 ## Требования
 
@@ -140,6 +140,41 @@ validation; test не оценивается и не перезаписывае�
 В `metadata.json` записываются SHA256 файлов `model.cbm`, `feature_schema.json`
 и `config.yaml`; при загрузке они проверяются, а упорядоченные имена признаков
 сверяются между схемой, metadata и моделью.
+
+## Поисковый профиль WANDS (BM25 → CatBoost)
+
+```powershell
+python -m main --config configs/wands_search.yaml
+python -m main --config configs/wands_search.yaml --debug
+python -m main --config configs/wands_search.yaml --stage retrieve
+python -m main --config configs/wands_search.yaml --stage rank
+python -m main --config configs/wands_search.yaml --stage evaluate
+```
+
+Выходы сохраняются в `outputs/wands/search/{full,debug}/`: `requests.parquet`,
+`catalog_texts.parquet`, `candidates.parquet` (top-K BM25), `scores.parquet`
+(исходный `source_rank` и новый `ranker_rank`), `top10_bm25.parquet`,
+`top10_ranked.parquet`, `config.yaml`, `metadata.json` и отдельные отчёты
+`judged_pool/{summary.json,per_request.parquet}` и
+`full_catalog/{summary.json,per_request.parquet}`. Стадия `rank` читает
+сохранённые пары/тексты и артефакт ранкера, не строит индекс и не использует
+разметку или обучение. У training (`configs/wands_ranker.yaml`) профили
+разделены: `search` и `model` в одном конфиге запрещены.
+
+Независимый вызов для новой фразы и для внешней таблицы пар:
+
+```python
+import polars as pl
+from main import load_config
+from src.search import rank_custom_candidates, rank_new_pairs, search_query
+
+cfg = load_config("configs/wands_search.yaml")
+top = search_query(cfg, "rug for teen room", top_k=10)  # без judgments
+keys = pl.DataFrame({"request_id": ["r1"], "item_id": ["30305"]})
+scores = rank_new_pairs(cfg, keys)  # без label
+# явно изменённые кандидаты — новый запуск со своим run_id
+# rank_custom_candidates(cfg, candidates, requests, catalog, run_id="custom-1")
+```
 
 ## Конфиг (`config.yaml`)
 

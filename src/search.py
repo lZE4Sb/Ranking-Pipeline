@@ -1,0 +1,908 @@
+"""Сквозной поиск WANDS: retrieve -> rank -> evaluate по отдельным стадиям."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import shutil
+import time
+from pathlib import Path
+
+import numpy as np
+import polars as pl
+from omegaconf import OmegaConf
+
+from src.data import WANDS_LABELS, build_wands_dataset
+from src.data.contracts import ITEM_ID, REQUEST_ID
+from src.features import (
+    FEATURE_SCHEMA_VERSION,
+    TOKENIZATION_SCHEME,
+    build_features,
+)
+from src.metrics import evaluate_protocol
+from src.ranking import (
+    LoadedRanker,
+    load_ranker_run,
+    predict_loaded_ranker,
+)
+from src.retrieval.bm25 import (
+    build_index,
+    retrieve,
+    score_pairs,
+    validate_retrieval_candidates,
+)
+
+SEARCH_STAGES = ("retrieve", "rank", "evaluate", "all")
+RESULT_COLUMNS = [
+    REQUEST_ID,
+    ITEM_ID,
+    "source_score",
+    "ranker_score",
+    "final_rank",
+]
+
+
+def _mode_name(debug: bool) -> str:
+    return "debug" if debug else "full"
+
+
+def default_search_output_dir(debug: bool) -> Path:
+    return Path("outputs/wands/search") / _mode_name(debug)
+
+
+def _ranker_artifact_dir(cfg, debug: bool, ranker_root=None) -> Path:
+    root = Path(ranker_root if ranker_root is not None else cfg.search.ranker_root)
+    return root / _mode_name(debug)
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _frame_checksum(frame: pl.DataFrame, columns: list[str]) -> str:
+    ordered = frame.select(columns).sort(columns)
+    buffer = io.StringIO()
+    ordered.write_csv(buffer)
+    return hashlib.sha256(buffer.getvalue().encode("utf-8")).hexdigest()
+
+
+def _write_json(path: Path, payload: dict) -> None:
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _library_versions() -> dict:
+    versions = {
+        "python": __import__("platform").python_version(),
+        "numpy": np.__version__,
+        "polars": pl.__version__,
+    }
+    try:
+        import catboost
+
+        versions["catboost"] = catboost.__version__
+    except ImportError:
+        pass
+    try:
+        import bm25s
+
+        versions["bm25s"] = getattr(bm25s, "__version__", "unknown")
+    except ImportError:
+        versions["bm25s"] = None
+    return versions
+
+
+def _retrieval_metadata(cfg) -> dict:
+    r = cfg.retrieval
+    return {
+        "name": str(r.name),
+        "method": str(r.method),
+        "k1": float(r.k1),
+        "b": float(r.b),
+        "k": int(r.k),
+        "tokenization_scheme": TOKENIZATION_SCHEME,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+    }
+
+
+def _validation_requests(prepared) -> tuple[list[str], pl.DataFrame]:
+    ids = prepared.request_splits.filter(pl.col("split") == "validation")[
+        "request_id"
+    ].to_list()
+    requests = (
+        prepared.dataset.requests.filter(pl.col("request_id").is_in(ids))
+        .select([REQUEST_ID, "query_text"])
+        .sort(REQUEST_ID)
+    )
+    if requests.height != len(ids):
+        raise ValueError("validation request ids are not covered by dataset.requests")
+    return ids, requests
+
+
+def _load_catalog_texts(prepared, candidates: pl.DataFrame) -> pl.DataFrame:
+    item_ids = sorted(candidates[ITEM_ID].unique().to_list()) if candidates.height else []
+    if not item_ids:
+        return pl.DataFrame(schema={ITEM_ID: pl.String, "title": pl.String})
+    catalog = prepared.dataset.catalog
+    return (
+        catalog.filter(pl.col(ITEM_ID).is_in(item_ids))
+        .select([ITEM_ID, "title"])
+        .sort(ITEM_ID)
+    )
+
+
+def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=None) -> dict:
+    """Построить индекс BM25 и сохранить кандидатов/запросы/метаданные."""
+    from main import _check_prepared_consistency
+
+    _check_prepared_consistency(cfg, prepared)
+    output_dir = Path(output_dir) if output_dir is not None else default_search_output_dir(prepared.debug)
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    _val_ids, val_requests = _validation_requests(prepared)
+    build_index_sec = 0.0
+    if index is None:
+        t0 = time.perf_counter()
+        index = build_index(prepared.dataset.catalog, cfg.retrieval)
+        build_index_sec = time.perf_counter() - t0
+    t0 = time.perf_counter()
+    candidates = retrieve(index, val_requests, k=int(cfg.retrieval.k))
+    retrieve_sec = time.perf_counter() - t0
+    catalog_texts = _load_catalog_texts(prepared, candidates)
+
+    requests_checksum = _frame_checksum(val_requests, [REQUEST_ID, "query_text"])
+    candidates_checksum = _frame_checksum(
+        candidates, [REQUEST_ID, ITEM_ID, "source", "source_score", "source_rank"]
+    )
+    catalog_checksum = _frame_checksum(
+        prepared.dataset.catalog.select([ITEM_ID]), [ITEM_ID]
+    )
+    raw_hashes = (
+        __import__("src.data.wands", fromlist=["raw_file_sha256"]).raw_file_sha256(
+            Path(cfg.data.raw_dir)
+        )
+        if cfg.data.adapter == "wands"
+        else {}
+    )
+    retrieval_desc = {
+        "adapter": prepared.adapter,
+        "task": prepared.task,
+        "debug": bool(prepared.debug),
+        "split_seed": int(prepared.split_seed),
+        "split_id": prepared.split_id,
+        "source_mode": prepared.source_mode,
+        "raw_fingerprint": prepared.raw_fingerprint,
+        "retrieval": _retrieval_metadata(cfg),
+        "requests_sha256": requests_checksum,
+        "candidates_sha256": candidates_checksum,
+        "catalog_item_ids_sha256": catalog_checksum,
+    }
+    run_id = hashlib.sha256(
+        json.dumps(retrieval_desc, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    metadata = {
+        "run_id": run_id,
+        "retrieve_run_id": run_id,
+        "stages": ["retrieve"],
+        "adapter": prepared.adapter,
+        "task": prepared.task,
+        "debug": bool(prepared.debug),
+        "split_seed": int(prepared.split_seed),
+        "split_id": prepared.split_id,
+        "source_mode": prepared.source_mode,
+        "raw_fingerprint": prepared.raw_fingerprint,
+        "raw_sha256": raw_hashes,
+        "catalog_rows": prepared.dataset.catalog.height,
+        "catalog_item_ids_sha256": catalog_checksum,
+        "tokenization_scheme": TOKENIZATION_SCHEME,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "retrieval": _retrieval_metadata(cfg),
+        "requests_rows": val_requests.height,
+        "requests_sha256": requests_checksum,
+        "candidates_rows": candidates.height,
+        "candidates_requests": candidates[REQUEST_ID].n_unique(),
+        "candidates_sha256": candidates_checksum,
+        "timings": {
+            "build_index_sec": build_index_sec,
+            "retrieve_sec": retrieve_sec,
+        },
+        "library_versions": _library_versions(),
+    }
+
+    val_requests.write_parquet(output_dir / "requests.parquet")
+    catalog_texts.write_parquet(output_dir / "catalog_texts.parquet")
+    candidates.write_parquet(output_dir / "candidates.parquet")
+    OmegaConf.save(cfg, output_dir / "config.yaml")
+    _write_json(output_dir / "metadata.json", metadata)
+    return {
+        "output_dir": output_dir,
+        "metadata": metadata,
+        "candidates": candidates,
+        "requests": val_requests,
+        "catalog_texts": catalog_texts,
+        "index": index,
+    }
+
+
+def _rank_frames(
+    cfg,
+    output_dir: Path,
+    candidates: pl.DataFrame,
+    requests: pl.DataFrame,
+    catalog_texts: pl.DataFrame,
+    metadata: dict,
+    *,
+    ranker_dir: Path,
+    run_metadata_existing: bool = True,
+) -> dict:
+    t0 = time.perf_counter()
+    loaded: LoadedRanker = load_ranker_run(ranker_dir)
+    artifact_metadata = loaded.metadata
+    if "debug" in metadata and bool(artifact_metadata.get("debug")) != bool(
+        metadata["debug"]
+    ):
+        raise ValueError(
+            "ranker artifact debug mode does not match search run: "
+            f"artifact={artifact_metadata.get('debug')}, run={metadata.get('debug')}"
+        )
+    if metadata.get("split_id") is not None and artifact_metadata.get(
+        "split_id"
+    ) != metadata.get("split_id"):
+        raise ValueError(
+            "ranker artifact split_id does not match search run split: "
+            f"artifact={artifact_metadata.get('split_id')}, run={metadata.get('split_id')}"
+        )
+
+    keys = candidates.select([REQUEST_ID, ITEM_ID])
+    cat_requests = requests.sort(REQUEST_ID)
+    t_feat0 = time.perf_counter()
+    features = build_features(keys, cat_requests, catalog_texts)
+    feature_build_sec = time.perf_counter() - t_feat0
+    t_pred0 = time.perf_counter()
+    predictions = predict_loaded_ranker(loaded, features)
+    predict_sec = time.perf_counter() - t_pred0
+    if predictions.height != candidates.height:
+        raise ValueError("prediction count differs from candidate count")
+    if not predictions.select([REQUEST_ID, ITEM_ID]).sort(
+        [REQUEST_ID, ITEM_ID]
+    ).equals(keys.sort([REQUEST_ID, ITEM_ID])):
+        raise ValueError("prediction key pairs differ from candidate key pairs")
+
+    joined = candidates.join(
+        predictions.rename({"score": "ranker_score"}),
+        on=[REQUEST_ID, ITEM_ID],
+        how="inner",
+    )
+    if joined.height != candidates.height:
+        raise ValueError("ranking lost candidate pairs")
+    joined = joined.sort(
+        [REQUEST_ID, "ranker_score", ITEM_ID],
+        descending=[False, True, False],
+        maintain_order=True,
+    ).with_columns(
+        pl.col(ITEM_ID).cum_count().over(REQUEST_ID).cast(pl.Int64).alias("ranker_rank")
+    )
+    scores = joined.sort([REQUEST_ID, ITEM_ID])
+    top_k = int(cfg.search.top_k)
+    top_bm25 = (
+        candidates.filter(pl.col("source_rank") <= top_k)
+        .select([REQUEST_ID, ITEM_ID, "source_score", "source_rank"])
+        .sort([REQUEST_ID, "source_rank"])
+    )
+    top_ranked = (
+        scores.filter(pl.col("ranker_rank") <= top_k)
+        .select(
+            [
+                REQUEST_ID,
+                ITEM_ID,
+                "source_score",
+                "source_rank",
+                "ranker_score",
+                "ranker_rank",
+            ]
+        )
+        .sort([REQUEST_ID, "ranker_rank"])
+    )
+    rank_sec = time.perf_counter() - t0
+
+    scores.write_parquet(output_dir / "scores.parquet")
+    top_bm25.write_parquet(output_dir / "top10_bm25.parquet")
+    top_ranked.write_parquet(output_dir / "top10_ranked.parquet")
+
+    metadata = dict(metadata)
+    stages = list(metadata.get("stages", []))
+    if "rank" not in stages:
+        stages.append("rank")
+    metadata["stages"] = stages
+    metadata["ranker"] = {
+        "model_name": artifact_metadata.get("model_name"),
+        "loss_function": artifact_metadata.get("loss_function"),
+        "random_seed": artifact_metadata.get("random_seed"),
+        "feature_names": list(loaded.feature_names),
+        "tokenization_scheme": loaded.tokenization_scheme,
+        "feature_schema_version": loaded.feature_schema_version,
+        "artifact_split_id": artifact_metadata.get("split_id"),
+        "artifact_debug": artifact_metadata.get("debug"),
+        "artifact_sha256": artifact_metadata.get("artifact_sha256"),
+    }
+    metadata["predictions_rows"] = scores.height
+    metadata["scores_sha256"] = _frame_checksum(
+        scores,
+        [
+            REQUEST_ID,
+            ITEM_ID,
+            "source_score",
+            "source_rank",
+            "ranker_score",
+            "ranker_rank",
+        ],
+    )
+    timings = dict(metadata.get("timings", {}))
+    timings["rank_sec"] = rank_sec
+    timings["feature_build_sec"] = feature_build_sec
+    timings["predict_sec"] = predict_sec
+    metadata["timings"] = timings
+    metadata["rank_run_id"] = hashlib.sha256(
+        json.dumps(
+            {
+                "retrieve_run_id": metadata.get("retrieve_run_id", metadata.get("run_id")),
+                "artifact_sha256": artifact_metadata.get("artifact_sha256"),
+                "top_k": top_k,
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    if run_metadata_existing:
+        metadata["run_id"] = metadata["rank_run_id"]
+    OmegaConf.save(cfg, output_dir / "config.yaml")
+    _write_json(output_dir / "metadata.json", metadata)
+    return {
+        "output_dir": output_dir,
+        "metadata": metadata,
+        "scores": scores,
+        "top_bm25": top_bm25,
+        "top_ranked": top_ranked,
+    }
+
+
+def run_rank(
+    cfg,
+    output_dir: str | Path | None = None,
+    *,
+    ranker_dir: str | Path | None = None,
+) -> dict:
+    """Стадия rank: читает сохранённые пары/тексты/артефакт без индекса и разметки."""
+    output_dir = Path(output_dir) if output_dir is not None else default_search_output_dir(cfg.general.debug)
+    metadata_path = output_dir / "metadata.json"
+    required = [
+        metadata_path,
+        output_dir / "requests.parquet",
+        output_dir / "catalog_texts.parquet",
+        output_dir / "candidates.parquet",
+    ]
+    missing = [str(path.name) for path in required if not path.exists()]
+    if missing:
+        raise FileNotFoundError(
+            f"Для стадии rank не хватает файлов запуска {output_dir}: {missing}"
+        )
+    metadata = _read_json(metadata_path)
+    if bool(metadata.get("debug")) != bool(cfg.general.debug):
+        raise ValueError(
+            "search run debug mode does not match config: "
+            f"run={metadata.get('debug')}, config={cfg.general.debug}"
+        )
+    saved_retrieval = metadata.get("retrieval")
+    current_retrieval = _retrieval_metadata(cfg)
+    if saved_retrieval != current_retrieval:
+        raise ValueError("retrieval config differs from saved search run")
+    requests = pl.read_parquet(output_dir / "requests.parquet")
+    catalog_texts = pl.read_parquet(output_dir / "catalog_texts.parquet")
+    candidates = pl.read_parquet(output_dir / "candidates.parquet")
+    validate_retrieval_candidates(
+        candidates, requests, k=int(cfg.retrieval.k), catalog=None
+    )
+    if ranker_dir is None:
+        ranker_dir = _ranker_artifact_dir(cfg, bool(metadata["debug"]))
+    else:
+        ranker_dir = Path(ranker_dir)
+    for stale in ("judged_pool", "full_catalog"):
+        shutil.rmtree(output_dir / stale, ignore_errors=True)
+    metadata["stages"] = [s for s in metadata.get("stages", []) if s != "evaluate"]
+    return _rank_frames(
+        cfg,
+        output_dir,
+        candidates,
+        requests,
+        catalog_texts,
+        metadata,
+        ranker_dir=ranker_dir,
+        run_metadata_existing=True,
+    )
+
+
+def rank_custom_candidates(
+    cfg,
+    candidates: pl.DataFrame,
+    requests: pl.DataFrame,
+    catalog: pl.DataFrame,
+    *,
+    run_id: str,
+    output_dir: str | Path | None = None,
+    ranker_dir: str | Path | None = None,
+    top_k: int | None = None,
+) -> dict:
+    """Явно подать изменённую таблицу кандидатов как новый запуск с своим run_id."""
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise ValueError("run_id must be a non-empty string")
+    debug = bool(cfg.general.debug)
+    if output_dir is None:
+        output_dir = default_search_output_dir(debug) / "runs" / run_id
+    output_dir = Path(output_dir)
+    if output_dir.exists():
+        shutil.rmtree(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    r = cfg.retrieval
+    req_df = requests.select([REQUEST_ID, "query_text"]).sort(REQUEST_ID)
+    cat_df = catalog.select([ITEM_ID, "title"]).sort(ITEM_ID)
+    validate_retrieval_candidates(
+        candidates, req_df, k=int(r.k), catalog=cat_df
+    )
+    cand_df = candidates.sort([REQUEST_ID, "source_rank"])
+    needed_items = sorted(cand_df[ITEM_ID].unique().to_list())
+    texts = cat_df.filter(pl.col(ITEM_ID).is_in(needed_items)) if needed_items else pl.DataFrame(schema={ITEM_ID: pl.String, "title": pl.String})
+    if ranker_dir is None:
+        ranker_dir = _ranker_artifact_dir(cfg, debug)
+    loaded = load_ranker_run(Path(ranker_dir))
+    if bool(loaded.metadata.get("debug")) != debug:
+        raise ValueError("ranker artifact debug mode does not match config")
+
+    metadata = {
+        "run_id": run_id,
+        "retrieve_run_id": run_id,
+        "custom_run": True,
+        "stages": ["retrieve"],
+        "adapter": str(cfg.data.adapter),
+        "task": str(cfg.data.task),
+        "debug": debug,
+        "split_seed": int(cfg.general.seed),
+        "split_id": loaded.metadata.get("split_id"),
+        "retrieval": _retrieval_metadata(cfg),
+        "tokenization_scheme": TOKENIZATION_SCHEME,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "requests_rows": req_df.height,
+        "requests_sha256": _frame_checksum(req_df, [REQUEST_ID, "query_text"]),
+        "candidates_rows": cand_df.height,
+        "candidates_sha256": _frame_checksum(
+            cand_df,
+            [REQUEST_ID, ITEM_ID, "source", "source_score", "source_rank"],
+        ),
+        "timings": {"build_index_sec": 0.0, "retrieve_sec": 0.0},
+        "library_versions": _library_versions(),
+    }
+    req_df.write_parquet(output_dir / "requests.parquet")
+    texts.write_parquet(output_dir / "catalog_texts.parquet")
+    cand_df.write_parquet(output_dir / "candidates.parquet")
+    OmegaConf.save(cfg, output_dir / "config.yaml")
+    _write_json(output_dir / "metadata.json", metadata)
+    if top_k is not None:
+        if type(top_k) is not int or top_k <= 0:
+            raise ValueError("top_k must be a positive int")
+        cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        cfg.search.top_k = top_k
+    return _rank_frames(
+        cfg,
+        output_dir,
+        cand_df,
+        req_df,
+        texts,
+        metadata,
+        ranker_dir=Path(ranker_dir),
+        run_metadata_existing=False,
+    )
+
+
+def _metric_records(
+    protocol: str,
+    method: str,
+    result_map: dict,
+    *,
+    slice_name: str = "validation",
+) -> tuple[list[dict], list[pl.DataFrame]]:
+    records = []
+    frames = []
+    for metric_name, result in result_map.items():
+        records.append(
+            {
+                "slice": slice_name,
+                "protocol": protocol,
+                "method": method,
+                "metric": result.metric,
+                "k": result.k,
+                "min_label": result.min_label,
+                "value": result.value,
+                "n_total": result.n_total,
+                "n_scored": result.n_scored,
+                "exclusions": result.exclusions,
+                "diagnostics": result.diagnostics,
+            }
+        )
+        frames.append(
+            result.per_request.select(
+                [REQUEST_ID, "value", "status"]
+            ).with_columns(
+                pl.lit(protocol).alias("protocol"),
+                pl.lit(method).alias("method"),
+                pl.lit(result.metric).alias("metric"),
+                pl.lit(result.k).cast(pl.Int64).alias("k"),
+                pl.lit(result.min_label).cast(pl.Int64).alias("min_label"),
+            )
+        )
+    return records, frames
+
+
+def run_evaluate(
+    cfg,
+    prepared,
+    output_dir: str | Path | None = None,
+    *,
+    index=None,
+) -> dict:
+    """Два отдельных отчёта на validation: judged_pool и full_catalog."""
+    from main import _check_prepared_consistency
+
+    _check_prepared_consistency(cfg, prepared)
+    output_dir = Path(output_dir) if output_dir is not None else default_search_output_dir(prepared.debug)
+    metadata_path = output_dir / "metadata.json"
+    if not metadata_path.exists():
+        raise FileNotFoundError(f"Нет metadata.json в {output_dir}; сначала выполните retrieve/rank")
+    metadata = _read_json(metadata_path)
+    if bool(metadata.get("debug")) != bool(prepared.debug):
+        raise ValueError("search run debug mode does not match prepared dataset")
+    if metadata.get("split_id") != prepared.split_id:
+        raise ValueError("search run split_id does not match prepared dataset split")
+    for filename in ("candidates.parquet", "scores.parquet"):
+        if not (output_dir / filename).exists():
+            raise FileNotFoundError(
+                f"Для стадии evaluate не хватает {filename}; выполните retrieve и rank"
+            )
+    if "ranker" not in metadata:
+        raise ValueError("search run is not ranked; выполните rank")
+
+    debug = bool(prepared.debug)
+    loaded = load_ranker_run(_ranker_artifact_dir(cfg, debug))
+    if bool(loaded.metadata.get("debug")) != debug:
+        raise ValueError("ranker artifact debug mode does not match search run")
+    if loaded.metadata.get("split_id") != prepared.split_id:
+        raise ValueError("ranker artifact split_id does not match search run")
+    if metadata["ranker"].get("artifact_sha256") != loaded.metadata.get(
+        "artifact_sha256"
+    ):
+        raise ValueError("ranker artifact changed since rank; rerun rank stage")
+
+    val_ids, val_requests = _validation_requests(prepared)
+    val_judgments = prepared.judgments.filter(pl.col("split") == "validation").select(
+        [REQUEST_ID, ITEM_ID, "label"]
+    )
+    candidates = pl.read_parquet(output_dir / "candidates.parquet")
+    saved_requests = pl.read_parquet(output_dir / "requests.parquet")
+    validate_retrieval_candidates(
+        candidates,
+        saved_requests,
+        k=int(cfg.retrieval.k),
+        catalog=prepared.dataset.catalog,
+    )
+    scores = pl.read_parquet(output_dir / "scores.parquet")
+
+    if index is None:
+        index = build_index(prepared.dataset.catalog, cfg.retrieval)
+
+    ks = list(cfg.metrics.ks)
+    min_label = cfg.metrics.min_label
+    judged_metrics = list(cfg.metrics.protocols.get("judged_pool", []))
+    full_metrics = list(cfg.metrics.protocols.get("full_catalog", []))
+    if not judged_metrics or not full_metrics:
+        raise ValueError("search evaluation requires both judged_pool and full_catalog metrics")
+
+    # judged_pool: все размеченные пары validation.
+    judged_keys = val_judgments.select([REQUEST_ID, ITEM_ID])
+    bm25_pair_scores = score_pairs(index, val_requests, judged_keys).rename(
+        {"score": "score"}
+    )
+    judged_features = build_features(
+        judged_keys, prepared.dataset.requests, prepared.dataset.catalog
+    )
+    cat_pair_preds = predict_loaded_ranker(loaded, judged_features)
+    judged_pool_records = []
+    judged_pool_frames = []
+    for k in ks:
+        for method, preds in (
+            ("bm25", bm25_pair_scores),
+            ("catboost", cat_pair_preds),
+        ):
+            result = evaluate_protocol(
+                "judged_pool",
+                val_ids,
+                preds,
+                val_judgments,
+                k=k,
+                min_label=min_label,
+                metrics=judged_metrics,
+            )
+            recs, frames = _metric_records("judged_pool", method, result)
+            judged_pool_records.extend(recs)
+            judged_pool_frames.extend(frames)
+    jp_dir = output_dir / "judged_pool"
+    jp_dir.mkdir(parents=True, exist_ok=True)
+    _write_json(
+        jp_dir / "summary.json",
+        {
+            "protocol": "judged_pool",
+            "split": "validation",
+            "n_requests": len(val_ids),
+            "metadata": {
+                "run_id": metadata.get("run_id"),
+                "split_id": metadata.get("split_id"),
+                "debug": debug,
+                "min_label": min_label,
+            },
+            "records": judged_pool_records,
+        },
+    )
+    pl.concat(judged_pool_frames, how="vertical").write_parquet(
+        jp_dir / "per_request.parquet"
+    )
+
+    # full_catalog: BM25 top-K кандидаты и та же сотня после CatBoost.
+    full_predictions = {
+        "bm25": candidates.select(
+            [REQUEST_ID, ITEM_ID, pl.col("source_score").alias("score")]
+        ),
+        "bm25_catboost": scores.select(
+            [REQUEST_ID, ITEM_ID, pl.col("ranker_score").alias("score")]
+        ),
+    }
+    full_records = []
+    full_frames = []
+    full_results: dict[str, dict[int, dict]] = {}
+    for k in ks:
+        full_results[str(k)] = {}
+        for method, preds in full_predictions.items():
+            result = evaluate_protocol(
+                "full_catalog",
+                val_ids,
+                preds,
+                val_judgments,
+                k=k,
+                min_label=min_label,
+                metrics=full_metrics,
+            )
+            full_results[str(k)][method] = result
+            recs, frames = _metric_records("full_catalog", method, result)
+            full_records.extend(recs)
+            full_frames.extend(frames)
+
+    fc_dir = output_dir / "full_catalog"
+    fc_dir.mkdir(parents=True, exist_ok=True)
+    recall_analysis = None
+    if "recall" in full_metrics and "100" in full_results and "10" in full_results:
+        rec100_bm25 = full_results["100"]["bm25"]["recall"].per_request
+        rec100_ranked = full_results["100"]["bm25_catboost"]["recall"].per_request
+        rec10_bm25 = full_results["10"]["bm25"]["recall"].per_request
+        rec10_ranked = full_results["10"]["bm25_catboost"]["recall"].per_request
+
+        cmp100 = rec100_bm25.rename({"value": "bm25", "status": "status_bm25"}).join(
+            rec100_ranked.rename({"value": "ranked", "status": "status_ranked"}),
+            on=REQUEST_ID,
+            how="inner",
+        )
+        for row in cmp100.to_dicts():
+            same_status = row["status_bm25"] == row["status_ranked"]
+            same_value = (
+                row["bm25"] is None and row["ranked"] is None
+            ) or (
+                row["bm25"] is not None
+                and row["ranked"] is not None
+                and abs(float(row["bm25"]) - float(row["ranked"])) <= 1e-12
+            )
+            if not (same_status and same_value):
+                raise ValueError(
+                    f"Recall@100 changed after ranking for request {row['request_id']}"
+                )
+
+        cmp10 = rec10_bm25.rename({"value": "bm25", "status": "status_bm25"}).join(
+            rec10_ranked.rename({"value": "ranked", "status": "status_ranked"}),
+            on=REQUEST_ID,
+            how="inner",
+        )
+        scored10 = cmp10.filter(
+            (pl.col("status_bm25") == "scored")
+            & (pl.col("status_ranked") == "scored")
+        ).with_columns((pl.col("ranked") - pl.col("bm25")).alias("delta"))
+        improved = int((scored10["delta"] > 1e-12).sum())
+        degraded = int((scored10["delta"] < -1e-12).sum())
+        unchanged = int(scored10.height - improved - degraded)
+        zero_recall100 = sorted(
+            rec100_bm25.filter(
+                (pl.col("status") == "scored") & (pl.col("value") == 0.0)
+            )[REQUEST_ID].to_list()
+        )
+        cmp10.write_parquet(fc_dir / "recall_comparison.parquet")
+        recall_analysis = {
+            "recall100_equal_before_after": True,
+            "recall100_scored_requests": int(
+                rec100_bm25.filter(pl.col("status") == "scored").height
+            ),
+            "zero_recall100_among_with_exact": len(zero_recall100),
+            "zero_recall100_requests": zero_recall100,
+            "recall10_improved": improved,
+            "recall10_unchanged": unchanged,
+            "recall10_degraded": degraded,
+        }
+
+    _write_json(
+        fc_dir / "summary.json",
+        {
+            "protocol": "full_catalog",
+            "split": "validation",
+            "n_requests": len(val_ids),
+            "metadata": {
+                "run_id": metadata.get("run_id"),
+                "split_id": metadata.get("split_id"),
+                "debug": debug,
+                "min_label": min_label,
+            },
+            "records": full_records,
+            "recall_analysis": recall_analysis,
+        },
+    )
+    pl.concat(full_frames, how="vertical").write_parquet(
+        fc_dir / "per_request.parquet"
+    )
+
+    metadata = dict(metadata)
+    stages = list(metadata.get("stages", []))
+    if "evaluate" not in stages:
+        stages.append("evaluate")
+    metadata["stages"] = stages
+    metadata["evaluate_timings"] = {}
+    _write_json(metadata_path, metadata)
+    return {
+        "output_dir": output_dir,
+        "judged_pool": judged_pool_records,
+        "full_catalog": full_records,
+        "recall_analysis": recall_analysis,
+    }
+
+
+def run_search(
+    cfg,
+    prepared=None,
+    *,
+    stage: str = "all",
+    output_dir: str | Path | None = None,
+) -> dict:
+    """Оркестратор стадий поиска retrieve/rank/evaluate/all."""
+    if stage not in SEARCH_STAGES:
+        raise ValueError(f"stage must be one of {SEARCH_STAGES}, got {stage!r}")
+    output_dir = (
+        Path(output_dir)
+        if output_dir is not None
+        else default_search_output_dir(bool(cfg.general.debug))
+    )
+    result: dict = {"output_dir": output_dir, "stage": stage}
+    retrieve_info = None
+    if stage in ("retrieve", "all"):
+        if prepared is None:
+            raise ValueError("stage retrieve requires prepared dataset")
+        retrieve_info = run_retrieve(cfg, prepared, output_dir)
+        result["retrieve"] = retrieve_info
+    if stage in ("rank", "all"):
+        result["rank"] = run_rank(cfg, output_dir)
+    if stage in ("evaluate", "all"):
+        if prepared is None:
+            raise ValueError("stage evaluate requires prepared dataset")
+        index = retrieve_info["index"] if retrieve_info is not None else None
+        result["evaluate"] = run_evaluate(
+            cfg, prepared, output_dir, index=index
+        )
+    return result
+
+
+def _load_texts_from_cfg(cfg) -> tuple[pl.DataFrame, pl.DataFrame]:
+    processed = Path(cfg.data.processed_dir)
+    if (processed / "requests.parquet").exists() and (
+        processed / "catalog.parquet"
+    ).exists():
+        return pl.read_parquet(processed / "requests.parquet"), pl.read_parquet(
+            processed / "catalog.parquet"
+        )
+    source_mode = cfg.data.get("source_mode", "pinned")
+    labels = {str(name): cfg.data.labels[name] for name in cfg.data.labels}
+    ds = build_wands_dataset(
+        Path(cfg.data.raw_dir), labels=labels, source_mode=source_mode
+    )
+    return ds.requests, ds.catalog
+
+
+def search_query(
+    cfg,
+    query_text: str,
+    *,
+    top_k: int | None = None,
+    request_id: str = "__query__",
+    ranker_dir: str | Path | None = None,
+    catalog: pl.DataFrame | None = None,
+) -> pl.DataFrame:
+    """Независимый вызов поиска для произвольной фразы (без judgments)."""
+    if not isinstance(query_text, str):
+        raise TypeError("query_text must be a string")
+    if catalog is None:
+        _requests_all, catalog = _load_texts_from_cfg(cfg)
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise ValueError("request_id must be a non-empty string")
+    request = pl.DataFrame({REQUEST_ID: [request_id], "query_text": [query_text]})
+    index = build_index(catalog, cfg.retrieval)
+    candidates = retrieve(index, request, k=int(cfg.retrieval.k))
+    limit = int(cfg.search.top_k if top_k is None else top_k)
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("top_k must be a positive int")
+    if candidates.height == 0:
+        return pl.DataFrame(
+            schema={
+                REQUEST_ID: pl.String,
+                ITEM_ID: pl.String,
+                "source_score": pl.Float64,
+                "ranker_score": pl.Float64,
+                "final_rank": pl.Int64,
+            }
+        )
+    keys = candidates.select([REQUEST_ID, ITEM_ID])
+    features = build_features(keys, request, catalog)
+    loaded = load_ranker_run(
+        Path(ranker_dir)
+        if ranker_dir is not None
+        else _ranker_artifact_dir(cfg, bool(cfg.general.debug))
+    )
+    preds = predict_loaded_ranker(loaded, features)
+    ranked = candidates.join(
+        preds.rename({"score": "ranker_score"}), on=[REQUEST_ID, ITEM_ID], how="inner"
+    )
+    if ranked.height != candidates.height:
+        raise ValueError("ranking lost candidate pairs")
+    ranked = ranked.sort(
+        ["ranker_score", "item_id"],
+        descending=[True, False],
+        maintain_order=True,
+    ).with_columns(
+        (pl.int_range(pl.len()) + 1).cast(pl.Int64).alias("final_rank")
+    )
+    return ranked.filter(pl.col("final_rank") <= limit).select(RESULT_COLUMNS)
+
+
+def rank_new_pairs(
+    cfg,
+    keys: pl.DataFrame,
+    *,
+    requests: pl.DataFrame | None = None,
+    catalog: pl.DataFrame | None = None,
+    ranker_dir: str | Path | None = None,
+) -> pl.DataFrame:
+    """Независимый вызов ранжирования внешней таблицы пар без разметки."""
+    if requests is None or catalog is None:
+        loaded_requests, loaded_catalog = _load_texts_from_cfg(cfg)
+        requests = loaded_requests if requests is None else requests
+        catalog = loaded_catalog if catalog is None else catalog
+    features = build_features(keys.select([REQUEST_ID, ITEM_ID]), requests, catalog)
+    loaded = load_ranker_run(
+        Path(ranker_dir)
+        if ranker_dir is not None
+        else _ranker_artifact_dir(cfg, bool(cfg.general.debug))
+    )
+    return predict_loaded_ranker(loaded, features)

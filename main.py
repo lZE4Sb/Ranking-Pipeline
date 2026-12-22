@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,6 +39,7 @@ from src.ranking import (
     prepare_training_set,
     save_ranker_run,
 )
+from src.search import run_search
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
 
@@ -184,6 +186,50 @@ def _validate_data(root: DictConfig) -> None:
         raise ValueError(f"data.split fractions must sum to 1, got {total}")
 
 
+def _validate_retrieval(root: DictConfig) -> None:
+    if "retrieval" not in root:
+        return
+    retrieval = _section(root, "retrieval")
+    name = _field(retrieval, "retrieval.name")
+    if name != "bm25":
+        raise ValueError(f"retrieval.name must be 'bm25', got {name!r}")
+    method = _field(retrieval, "retrieval.method")
+    if method != "lucene":
+        raise ValueError(f"retrieval.method must be 'lucene', got {method!r}")
+    k1 = _field(retrieval, "retrieval.k1")
+    if not _is_number(k1) or not math.isfinite(k1) or k1 < 0:
+        raise ValueError(f"retrieval.k1 must be finite and >= 0, got {k1!r}")
+    b = _field(retrieval, "retrieval.b")
+    if not _is_number(b) or not math.isfinite(b) or not 0 <= b <= 1:
+        raise ValueError(f"retrieval.b must be finite in [0, 1], got {b!r}")
+    k = _field(retrieval, "retrieval.k")
+    if type(k) is not int or k <= 0:
+        raise ValueError(f"retrieval.k must be a positive int, got {k!r}")
+
+
+def _validate_search(root: DictConfig) -> None:
+    if "search" not in root:
+        return
+    if "model" in root:
+        raise ValueError("search and model training cannot be combined in one profile")
+    if "retrieval" not in root:
+        raise ValueError("search profile requires a retrieval section")
+    search = _section(root, "search")
+    ranker_root = _field(search, "search.ranker_root")
+    if type(ranker_root) is not str or not ranker_root.strip():
+        raise TypeError(
+            f"search.ranker_root must be a non-empty str, got {ranker_root!r}"
+        )
+    top_k = _field(search, "search.top_k")
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError(f"search.top_k must be a positive int, got {top_k!r}")
+    retrieval_k = root["retrieval"]["k"]
+    if top_k > retrieval_k:
+        raise ValueError(
+            f"search.top_k ({top_k}) must be <= retrieval.k ({retrieval_k})"
+        )
+
+
 def _validate_metrics(root: DictConfig) -> None:
     metrics = _section(root, "metrics")
 
@@ -222,7 +268,11 @@ def _validate_metrics(root: DictConfig) -> None:
         )
     adapter = root["data"]["adapter"]
     for protocol, metric_list in protocols.items():
-        if protocol == "full_catalog" and adapter == "wands":
+        if (
+            protocol == "full_catalog"
+            and adapter == "wands"
+            and "retrieval" not in root
+        ):
             raise ValueError(
                 "protocol 'full_catalog' is not available for wands "
                 "without a candidate source"
@@ -288,6 +338,8 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
     _validate_general(cfg)
     _validate_data(cfg)
+    _validate_retrieval(cfg)
+    _validate_search(cfg)
     _validate_metrics(cfg)
     if "model" in cfg:
         _validate_model(cfg)
@@ -938,6 +990,11 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Ranking pipeline entry point")
     parser.add_argument("--config", default="config.yaml")
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument(
+        "--stage",
+        choices=["retrieve", "rank", "evaluate", "all"],
+        default="all",
+    )
     return parser.parse_args(argv)
 
 
@@ -955,6 +1012,51 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "search" in cfg:
+        if args.stage == "rank":
+            search_info = run_search(cfg, None, stage="rank")
+        else:
+            prepared = prepare_dataset(cfg)
+            search_info = run_search(cfg, prepared, stage=args.stage)
+        print(f"search stage={args.stage} output={search_info['output_dir']}")
+        if "retrieve" in search_info:
+            meta = search_info["retrieve"]["metadata"]
+            timings = meta["timings"]
+            print(
+                f"  retrieve: requests={meta['requests_rows']} "
+                f"candidates={meta['candidates_rows']} "
+                f"requests_with_candidates={meta['candidates_requests']} "
+                f"build_index_sec={timings['build_index_sec']:.3f} "
+                f"retrieve_sec={timings['retrieve_sec']:.3f}"
+            )
+        if "rank" in search_info:
+            meta = search_info["rank"]["metadata"]
+            timings = meta["timings"]
+            print(
+                f"  rank: predictions={meta['predictions_rows']} "
+                f"rank_sec={timings['rank_sec']:.3f} "
+                f"top_k={cfg.search.top_k}"
+            )
+        if "evaluate" in search_info:
+            evaluation = search_info["evaluate"]
+            print("  judged_pool:")
+            for row in evaluation["judged_pool"]:
+                value = "null" if row["value"] is None else f"{row['value']:.8f}"
+                print(
+                    f"    {row['method']} | {row['metric']}@{row['k']} | "
+                    f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
+                )
+            print("  full_catalog:")
+            for row in evaluation["full_catalog"]:
+                value = "null" if row["value"] is None else f"{row['value']:.8f}"
+                print(
+                    f"    {row['method']} | {row['metric']}@{row['k']} | "
+                    f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
+                )
+            if evaluation.get("recall_analysis"):
+                print(f"  recall_analysis: {evaluation['recall_analysis']}")
+        return
 
     prepared = prepare_dataset(cfg)
     result = summarize_dataset(prepared)
