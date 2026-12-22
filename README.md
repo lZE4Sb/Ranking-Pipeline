@@ -90,6 +90,21 @@ baseline summary:
 При `general.debug: true` отладочный режим оставляет целые группы внутри каждого
 сплита (`data.split.debug_fraction`).
 
+Профиль WANDS (после локальной загрузки исходников, см. раздел «Данные WANDS»):
+
+```powershell
+python -m main --config configs/wands.yaml
+python -m main --config configs/wands.yaml --debug
+```
+
+Полный запуск фиксирует `data/wands/processed/request_splits.parquet` и
+`manifest.json`; `--debug` отбирает целые группы из сохранённых сплитов в памяти,
+оставляет полный каталог и не перезаписывает полные артефакты. Профиль WANDS
+запускает только `judged_pool` на validation (без Recall/MRR/Judged и без оценки
+test); сводка и результаты по запросам сохраняются в `outputs/wands/`
+(для debug — `outputs/wands/debug/`). EDA: `reports/wands_eda.md`,
+эталонные числа: `reports/wands_reference.json`.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

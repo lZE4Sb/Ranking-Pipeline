@@ -1,6 +1,7 @@
 """Точка входа: загрузка и валидация конфига, подготовка данных, сводки."""
 
 import argparse
+import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -396,35 +397,84 @@ def run_synthetic(cfg: DictConfig, prepared: PreparedDataset | None = None) -> d
     return summarize_dataset(prepared)
 
 
+def _save_wands_outputs(records: list[dict], output_dir: Path) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    summary_records = [
+        {key: value for key, value in record.items() if key != "per_request"}
+        for record in records
+    ]
+    (output_dir / "validation_baselines_summary.json").write_text(
+        json.dumps(summary_records, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    frames = []
+    for record in records:
+        frame = record["per_request"].with_columns(
+            pl.lit(record["split"]).alias("split"),
+            pl.lit(record["baseline"]).alias("baseline"),
+            pl.lit(record["protocol"]).alias("protocol"),
+            pl.lit(record["metric"]).alias("metric"),
+            pl.lit(record["k"]).cast(pl.Int64).alias("k"),
+            pl.lit(record["min_label"]).cast(pl.Int64).alias("min_label"),
+        )
+        frames.append(frame)
+    schema = {
+        "request_id": pl.String,
+        "value": pl.Float64,
+        "status": pl.String,
+        "split": pl.String,
+        "baseline": pl.String,
+        "protocol": pl.String,
+        "metric": pl.String,
+        "k": pl.Int64,
+        "min_label": pl.Int64,
+    }
+    per_request = (
+        pl.concat(frames, how="vertical") if frames else pl.DataFrame(schema=schema)
+    )
+    per_request.write_parquet(
+        output_dir / "validation_baselines_per_request.parquet"
+    )
+
+
 def run_baselines(
-    cfg: DictConfig, prepared: PreparedDataset | None = None
+    cfg: DictConfig,
+    prepared: PreparedDataset | None = None,
+    *,
+    output_dir: str | Path | None = None,
 ) -> list[dict]:
     """Сравнить constant/random baseline на подготовленном датасете."""
     if prepared is None:
         prepared = prepare_dataset(cfg)
-    if prepared.adapter != "synthetic":
-        raise NotImplementedError(f"baselines are not implemented for {prepared.adapter!r}")
-
     seed = cfg.general.seed
     ks = list(cfg.metrics.ks)
     min_label = cfg.metrics.min_label
     full_names = list(cfg.metrics.protocols.get("full_catalog", []))
     judged_names = list(cfg.metrics.protocols.get("judged_pool", []))
 
+    if prepared.adapter == "wands":
+        if full_names:
+            raise ValueError("full_catalog requires a candidate source")
+        splits_to_eval = ("validation",)
+    elif prepared.adapter == "synthetic":
+        splits_to_eval = ("train", "validation", "test")
+    else:
+        raise NotImplementedError(f"baselines are not implemented for {prepared.adapter!r}")
+
     rows: list[dict] = []
-    for split_name in ("train", "validation", "test"):
+    for split_name in splits_to_eval:
         ids = prepared.request_splits.filter(pl.col("split") == split_name)[
             "request_id"
         ].to_list()
-        if not ids:
-            continue
-        split_candidates = prepared.candidates.filter(
-            pl.col("split") == split_name
-        ).select(["request_id", "item_id", "score"])
         split_judgments = prepared.judgments.filter(
             pl.col("split") == split_name
         ).select(["request_id", "item_id", "label"])
         pool_keys = split_judgments.select(["request_id", "item_id"])
+        if full_names:
+            split_candidates = prepared.candidates.filter(
+                pl.col("split") == split_name
+            ).select(["request_id", "item_id", "score"])
+        else:
+            split_candidates = None
         for baseline_name in ("constant", "random"):
             full_preds = (
                 make_baseline(baseline_name, split_candidates, seed=seed)
@@ -449,7 +499,9 @@ def run_baselines(
                     )
                     for result in full.values():
                         rows.append(
-                            _metric_record(split_name, baseline_name, "full_catalog", result)
+                            _metric_record(
+                                split_name, baseline_name, "full_catalog", result
+                            )
                         )
                 if judged_names:
                     judged = evaluate_protocol(
@@ -463,8 +515,19 @@ def run_baselines(
                     )
                     for result in judged.values():
                         rows.append(
-                            _metric_record(split_name, baseline_name, "judged_pool", result)
+                            _metric_record(
+                                split_name, baseline_name, "judged_pool", result
+                            )
                         )
+
+    if prepared.adapter == "wands":
+        if output_dir is None:
+            output_dir = (
+                Path("outputs/wands/debug")
+                if cfg.general.debug
+                else Path("outputs/wands")
+            )
+        _save_wands_outputs(rows, Path(output_dir))
     return rows
 
 
