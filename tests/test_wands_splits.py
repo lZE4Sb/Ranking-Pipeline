@@ -7,7 +7,7 @@ import polars as pl
 import pytest
 from omegaconf import OmegaConf
 
-from main import load_config, prepare_dataset, summarize_dataset
+from main import load_config, prepare_dataset, run_baselines, summarize_dataset
 from src.data.wands import wands_eda_summary
 
 QUERY_HEADER = "query_id\tquery\tquery_class"
@@ -40,10 +40,17 @@ def _write_split_fixture(root: Path, n_queries: int = 6):
     return raw
 
 
-def _wands_cfg(tmp_path: Path, raw_dir: Path, processed_dir: Path):
+def _wands_cfg(
+    tmp_path: Path,
+    raw_dir: Path,
+    processed_dir: Path,
+    *,
+    source_mode: str = "local",
+):
     cfg = load_config("configs/wands.yaml")
     cfg.data.raw_dir = str(raw_dir)
     cfg.data.processed_dir = str(processed_dir)
+    cfg.data.source_mode = source_mode
     return cfg
 
 
@@ -76,6 +83,7 @@ def test_frozen_splits_manifest_and_debug_do_not_overwrite(tmp_path):
     manifest = json.loads(manifest_bytes.decode("utf-8"))
 
     for key in (
+        "source_mode",
         "raw_sha256",
         "cleaning_rules_version",
         "seed",
@@ -86,6 +94,13 @@ def test_frozen_splits_manifest_and_debug_do_not_overwrite(tmp_path):
         "request_splits_sha256",
     ):
         assert key in manifest
+    assert manifest["source_mode"] == "local"
+    assert manifest["wands_commit"] is None
+
+    # метаданные подготовки неизменяемы и заполнены
+    assert prepared.debug is False
+    assert prepared.split_seed == 42
+    assert prepared.split_id
     assert str(tmp_path) not in manifest_bytes.decode("utf-8")
     assert "C:\\" not in manifest_bytes.decode("utf-8")
 
@@ -109,6 +124,46 @@ def test_frozen_splits_manifest_and_debug_do_not_overwrite(tmp_path):
     cfg.general.debug = False
     again = prepare_dataset(cfg)
     assert again.request_splits.sort("request_id").equals(full_splits.sort("request_id"))
+
+
+def test_missing_snapshot_table_is_restored(tmp_path):
+    raw = _write_split_fixture(tmp_path)
+    processed = tmp_path / "processed"
+    cfg = _wands_cfg(tmp_path, raw, processed)
+    prepare_dataset(cfg)
+    catalog_before = (processed / "catalog.parquet").read_bytes()
+    splits_before = (processed / "request_splits.parquet").read_bytes()
+
+    (processed / "catalog.parquet").unlink()
+    prepare_dataset(cfg)
+    assert (processed / "catalog.parquet").exists()
+    assert (processed / "catalog.parquet").read_bytes() == catalog_before
+    assert (processed / "request_splits.parquet").read_bytes() == splits_before
+
+
+def test_pinned_mode_rejects_tmp_fixture_before_writing(tmp_path):
+    raw = _write_split_fixture(tmp_path)
+    processed = tmp_path / "processed"
+    cfg = _wands_cfg(tmp_path, raw, processed, source_mode="pinned")
+    with pytest.raises(ValueError, match="pinned"):
+        prepare_dataset(cfg)
+    assert not processed.exists()
+
+
+def test_mixing_prepared_full_and_debug_cfg_rejected(tmp_path):
+    raw = _write_split_fixture(tmp_path)
+    cfg = _wands_cfg(tmp_path, raw, tmp_path / "processed")
+    prepared = prepare_dataset(cfg)
+    cfg.general.debug = True
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="PreparedDataset"):
+        run_baselines(cfg, prepared, output_dir=out)
+    assert not out.exists()
+
+    cfg.general.debug = False
+    cfg.general.seed = 7
+    with pytest.raises(ValueError, match="split_seed"):
+        run_baselines(cfg, prepared, output_dir=out)
 
 
 def test_incompatible_manifest_rejected_without_overwrite(tmp_path):
@@ -141,7 +196,12 @@ def test_wands_rejects_reversed_labels(tmp_path):
 def test_integration_wands_splits_and_debug_reference(tmp_path):
     root = Path(__file__).resolve().parents[1]
     reference = json.loads((root / "reports" / "wands_reference.json").read_text(encoding="utf-8"))
-    cfg = _wands_cfg(tmp_path, root / "data" / "wands" / "raw", tmp_path / "processed")
+    cfg = _wands_cfg(
+        tmp_path,
+        root / "data" / "wands" / "raw",
+        tmp_path / "processed",
+        source_mode="pinned",
+    )
 
     prepared = prepare_dataset(cfg)
     summary = summarize_dataset(prepared)["summary"]
@@ -160,6 +220,14 @@ def test_integration_wands_splits_and_debug_reference(tmp_path):
     for split_name in ("train", "validation", "test"):
         assert debug_summary[split_name]["requests"] == reference["debug"][split_name]["requests"]
         assert debug_summary[split_name]["judged_pairs"] == reference["debug"][split_name]["pairs"]
+
+    # старый manifest без source_mode совместим для pinned
+    manifest_path = tmp_path / "processed" / "manifest.json"
+    stored = json.loads(manifest_path.read_text(encoding="utf-8"))
+    stored.pop("source_mode", None)
+    manifest_path.write_text(json.dumps(stored), encoding="utf-8")
+    cfg.general.debug = False
+    prepare_dataset(cfg)
 
     eda = wands_eda_summary(prepared.dataset)
     assert eda["labels"] == reference["dataset"]["labels"]

@@ -16,6 +16,8 @@ from src.data.splits import (
     assign_splits,
     attach_split,
     select_debug_groups,
+    splits_checksum,
+    validate_request_splits,
     validate_split_groups,
 )
 from src.data.synthetic import (
@@ -56,6 +58,8 @@ __all__ = [
     "request_splits_checksum",
     "save_wands_tables",
     "select_debug_groups",
+    "splits_checksum",
+    "validate_request_splits",
     "validate_split_groups",
     "wands_eda_summary",
     "attach_split",

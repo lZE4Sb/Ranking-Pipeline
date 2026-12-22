@@ -19,6 +19,7 @@ from src.data import (
     load_or_create_wands_splits,
     make_synthetic_dataset,
     select_debug_groups,
+    splits_checksum,
     validate_dataset,
 )
 from src.env import seed_everything
@@ -27,7 +28,7 @@ from src.metrics import METRICS, PROTOCOL_METRICS, evaluate_protocol
 VALID_TASKS = {"search", "provided", "personal", "item"}
 
 
-@dataclass
+@dataclass(frozen=True)
 class PreparedDataset:
     adapter: str
     task: str
@@ -35,6 +36,9 @@ class PreparedDataset:
     request_splits: pl.DataFrame
     candidates: pl.DataFrame | None
     judgments: pl.DataFrame
+    debug: bool
+    split_seed: int
+    split_id: str
 
 
 def _section(root: DictConfig, name: str) -> DictConfig:
@@ -95,6 +99,12 @@ def _validate_data(root: DictConfig) -> None:
                 raise TypeError(
                     f"data.{field_name} must be a non-empty str, got {value!r}"
                 )
+        source_mode = data.get("source_mode", "pinned")
+        if source_mode not in ("pinned", "local"):
+            raise ValueError(
+                "data.source_mode must be 'pinned' or 'local', "
+                f"got {source_mode!r}"
+            )
 
     labels = _field(data, "data.labels")
     if not isinstance(labels, DictConfig) or len(labels) == 0:
@@ -221,7 +231,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
 
 
 def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
-    """Провалидировать и подготовить данные адаптера (пока synthetic/search)."""
+    """Провалидировать и подготовить данные поддерживаемых адаптеров."""
     seed = cfg.general.seed
     debug = cfg.general.debug
     data_cfg = cfg.data
@@ -240,9 +250,16 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
             )
         raw_dir = Path(data_cfg.raw_dir)
         processed_dir = Path(data_cfg.processed_dir)
-        dataset = build_wands_dataset(raw_dir, labels=labels)
+        source_mode = data_cfg.get("source_mode", "pinned")
+        dataset = build_wands_dataset(
+            raw_dir, labels=labels, source_mode=source_mode
+        )
         splits = load_or_create_wands_splits(
-            dataset, cfg=cfg, raw_dir=raw_dir, processed_dir=processed_dir
+            dataset,
+            cfg=cfg,
+            raw_dir=raw_dir,
+            processed_dir=processed_dir,
+            source_mode=source_mode,
         )
         if debug:
             splits = select_debug_groups(
@@ -260,6 +277,9 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
             request_splits=splits,
             candidates=None,
             judgments=judgments,
+            debug=bool(debug),
+            split_seed=int(seed),
+            split_id=splits_checksum(splits),
         )
 
     if adapter != "synthetic" or task != "search":
@@ -302,6 +322,9 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
         request_splits=request_splits,
         candidates=candidates,
         judgments=judgments,
+        debug=bool(debug),
+        split_seed=int(seed),
+        split_id=splits_checksum(request_splits),
     )
 
 
@@ -397,14 +420,40 @@ def run_synthetic(cfg: DictConfig, prepared: PreparedDataset | None = None) -> d
     return summarize_dataset(prepared)
 
 
-def _save_wands_outputs(records: list[dict], output_dir: Path) -> None:
+def _check_prepared_consistency(cfg: DictConfig, prepared: PreparedDataset) -> None:
+    mismatches = []
+    if prepared.adapter != cfg.data.adapter:
+        mismatches.append("adapter")
+    if prepared.task != cfg.data.task:
+        mismatches.append("task")
+    if bool(prepared.debug) != bool(cfg.general.debug):
+        mismatches.append("debug")
+    if int(prepared.split_seed) != int(cfg.general.seed):
+        mismatches.append("split_seed")
+    if prepared.split_id != splits_checksum(prepared.request_splits):
+        mismatches.append("split_id")
+    if mismatches:
+        raise ValueError(
+            "PreparedDataset не соответствует конфигу запуска: "
+            + ", ".join(mismatches)
+        )
+
+
+def _save_wands_outputs(
+    records: list[dict], output_dir: Path, metadata: dict
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     summary_records = [
         {key: value for key, value in record.items() if key != "per_request"}
         for record in records
     ]
     (output_dir / "validation_baselines_summary.json").write_text(
-        json.dumps(summary_records, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps(
+            {"metadata": metadata, "records": summary_records},
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
     )
     frames = []
     for record in records:
@@ -445,6 +494,7 @@ def run_baselines(
     """Сравнить constant/random baseline на подготовленном датасете."""
     if prepared is None:
         prepared = prepare_dataset(cfg)
+    _check_prepared_consistency(cfg, prepared)
     seed = cfg.general.seed
     ks = list(cfg.metrics.ks)
     min_label = cfg.metrics.min_label
@@ -524,10 +574,25 @@ def run_baselines(
         if output_dir is None:
             output_dir = (
                 Path("outputs/wands/debug")
-                if cfg.general.debug
+                if prepared.debug
                 else Path("outputs/wands")
             )
-        _save_wands_outputs(rows, Path(output_dir))
+        split_counts = {
+            row["split"]: int(row["len"])
+            for row in prepared.request_splits.group_by("split")
+            .len()
+            .sort("split")
+            .to_dicts()
+        }
+        metadata = {
+            "adapter": prepared.adapter,
+            "task": prepared.task,
+            "debug": bool(prepared.debug),
+            "split_seed": int(prepared.split_seed),
+            "split_id": prepared.split_id,
+            "split_counts": split_counts,
+        }
+        _save_wands_outputs(rows, Path(output_dir), metadata)
     return rows
 
 

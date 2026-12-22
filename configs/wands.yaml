@@ -6,6 +6,7 @@ data:
   task: search
   raw_dir: data/wands/raw
   processed_dir: data/wands/processed
+  source_mode: pinned
   labels: {Irrelevant: 0, Partial: 1, Exact: 2}
   split:
     train_fraction: 0.6

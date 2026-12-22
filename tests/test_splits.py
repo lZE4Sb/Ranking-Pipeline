@@ -7,6 +7,8 @@ from src.data import (
     assign_splits,
     attach_split,
     make_synthetic_dataset,
+    validate_request_splits,
+    validate_split_groups,
 )
 
 
@@ -131,6 +133,42 @@ def test_empty_output_and_missed_positive_preserved():
         candidates.select(["request_id", "item_id"]).iter_rows()
     )
     assert ("r3", "i10") not in candidate_pairs
+
+
+def test_split_map_validation_rejects_duplicates_nulls_and_mismatches():
+    requests = pl.DataFrame(
+        {"request_id": ["q1", "q2"], "query_text": ["a", "b"]}
+    )
+    good = pl.DataFrame(
+        {"request_id": ["q1", "q2"], "split": ["train", "validation"]}
+    )
+    validate_split_groups(requests, good)
+
+    dup = pl.DataFrame(
+        {"request_id": ["q1", "q1"], "split": ["train", "validation"]}
+    )
+    with pytest.raises(ValueError, match="unique"):
+        validate_request_splits(requests, dup)
+
+    nulls = pl.DataFrame(
+        {"request_id": ["q1", "q2"], "split": ["train", None]},
+        schema={"request_id": pl.String, "split": pl.String},
+    )
+    with pytest.raises(ValueError, match="null"):
+        validate_request_splits(requests, nulls)
+
+    missing = pl.DataFrame(
+        {"request_id": ["q1"], "split": ["train"]},
+        schema={"request_id": pl.String, "split": pl.String},
+    )
+    with pytest.raises(ValueError, match="match requests"):
+        validate_request_splits(requests, missing)
+
+    unknown_split = pl.DataFrame(
+        {"request_id": ["q1", "q2"], "split": ["train", "holdout"]}
+    )
+    with pytest.raises(ValueError, match="unknown split"):
+        validate_request_splits(requests, unknown_split)
 
 
 def test_debug_drops_groups_from_candidates_and_judgments():

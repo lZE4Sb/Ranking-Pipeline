@@ -8,6 +8,7 @@ import polars as pl
 import pytest
 
 from src.data.wands import (
+    WANDS_PINNED_SHA256,
     WANDS_REVISION,
     build_wands_dataset,
     judged_pool_pairs,
@@ -54,7 +55,7 @@ def _valid_fixture_rows():
 
 def test_build_valid_fixture_and_conflict_rules(tmp_path):
     raw = _write_raw(tmp_path, *_valid_fixture_rows())
-    ds = build_wands_dataset(raw)
+    ds = build_wands_dataset(raw, source_mode="local")
 
     # строковый ID "001" сохранён, дубль одинаковой метки свёрнут
     assert ds.requests["request_id"].to_list() == ["q1", "q2"]
@@ -82,7 +83,6 @@ def test_build_valid_fixture_and_conflict_rules(tmp_path):
     assert row["review_count"] is None
     assert row["category_hierarchy"] == "Cat / Sub"
 
-    # пространство запросов не смешивается с ID товаров, разметка ссылается на каталог
     assert ds.labels == {"Irrelevant": 0, "Partial": 1, "Exact": 2}
     assert ds.candidates is None
 
@@ -93,8 +93,8 @@ def test_fixture_row_order_does_not_change_tables(tmp_path):
     raw_b = _write_raw(
         tmp_path / "b", list(reversed(queries)), list(reversed(products)), list(reversed(labels))
     )
-    a = build_wands_dataset(raw_a)
-    b = build_wands_dataset(raw_b)
+    a = build_wands_dataset(raw_a, source_mode="local")
+    b = build_wands_dataset(raw_b, source_mode="local")
     assert a.requests.equals(b.requests)
     assert a.catalog.equals(b.catalog)
     assert a.judgments.equals(b.judgments)
@@ -103,7 +103,7 @@ def test_fixture_row_order_does_not_change_tables(tmp_path):
 
 def test_parquet_roundtrip_and_pool_keys(tmp_path):
     raw = _write_raw(tmp_path, *_valid_fixture_rows())
-    ds = build_wands_dataset(raw)
+    ds = build_wands_dataset(raw, source_mode="local")
     processed = tmp_path / "processed"
     save_wands_tables(ds, processed)
     loaded = load_wands_tables(processed)
@@ -123,21 +123,21 @@ def test_rejected_inputs_have_diagnostic_examples(tmp_path):
     queries, products, labels = _valid_fixture_rows()
     raw = _write_raw(tmp_path, queries, products, [*labels, "d0\tq1\t001\tGreat"])
     with pytest.raises(ValueError, match="пример"):
-        build_wands_dataset(raw)
+        build_wands_dataset(raw, source_mode="local")
 
     raw = _write_raw(tmp_path / "lost_q", queries, products, [*labels, "d0\tq999\t001\tExact"])
     with pytest.raises(ValueError, match="query_id"):
-        build_wands_dataset(raw)
+        build_wands_dataset(raw, source_mode="local")
 
     raw = _write_raw(tmp_path / "lost_p", queries, products, [*labels, "d0\tq1\t999\tExact"])
     with pytest.raises(ValueError, match="product_id"):
-        build_wands_dataset(raw)
+        build_wands_dataset(raw, source_mode="local")
 
     bad_products = list(products)
     bad_products[0] = "001\t   \tShoes\tCat / Sub\tdesc\tfeat\t1\t1\t1"
     raw = _write_raw(tmp_path / "empty_title", queries, bad_products, labels)
     with pytest.raises(ValueError, match="product_name"):
-        build_wands_dataset(raw)
+        build_wands_dataset(raw, source_mode="local")
 
 
 def test_missing_raw_file_raises(tmp_path):
@@ -145,6 +145,14 @@ def test_missing_raw_file_raises(tmp_path):
     (raw / "label.csv").unlink()
     with pytest.raises(FileNotFoundError):
         read_wands_raw(raw)
+
+
+def test_pinned_mode_rejects_foreign_fixture(tmp_path):
+    raw = _write_raw(tmp_path, *_valid_fixture_rows())
+    with pytest.raises(ValueError, match="pinned"):
+        build_wands_dataset(raw, source_mode="pinned")
+    with pytest.raises(ValueError, match="source_mode"):
+        build_wands_dataset(raw, source_mode="unknown")
 
 
 @pytest.mark.skipif(
@@ -156,6 +164,8 @@ def test_integration_wands_reference_counts():
     raw_dir = root / "data" / "wands" / "raw"
     reference = json.loads((root / "reports" / "wands_reference.json").read_text(encoding="utf-8"))
 
+    assert WANDS_PINNED_SHA256 == reference["raw_sha256"]
+    assert WANDS_REVISION == reference["wands_commit"]
     for filename, expected_hash in reference["raw_sha256"].items():
         digest = hashlib.sha256((raw_dir / filename).read_bytes()).hexdigest()
         assert digest == expected_hash
@@ -165,7 +175,7 @@ def test_integration_wands_reference_counts():
     assert raw["products"].height == reference["dataset"]["catalog"]
     assert raw["labels"].height == reference["dataset"]["raw_judgments"]
 
-    ds = build_wands_dataset(raw_dir)
+    ds = build_wands_dataset(raw_dir, source_mode="pinned")
     assert ds.requests.height == reference["dataset"]["requests"]
     assert ds.catalog.height == reference["dataset"]["catalog"]
     assert ds.judgments.height == reference["dataset"]["clean_pairs"]
@@ -178,4 +188,3 @@ def test_integration_wands_reference_counts():
         "Exact": ds.judgments.filter(pl.col("label") == 2).height,
     }
     assert counts == reference["dataset"]["labels"]
-    assert WANDS_REVISION == reference["wands_commit"]

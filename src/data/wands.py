@@ -20,11 +20,25 @@ from src.data.contracts import (
     validate_requests,
 )
 from src.data.dataset import RankingDataset
-from src.data.splits import SPLIT, SPLIT_NAMES, assign_splits, validate_split_groups
+from src.data.splits import (
+    SPLIT,
+    SPLIT_NAMES,
+    assign_splits,
+    splits_checksum,
+    validate_split_groups,
+)
 
 WANDS_REVISION = "3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5"
 WANDS_LABELS = {"Irrelevant": 0, "Partial": 1, "Exact": 2}
 CLEANING_RULES_VERSION = "wands-clean-v1"
+WANDS_SOURCE_MODES = ("pinned", "local")
+
+# Версионируемая спецификация закреплённого официального набора WANDS.
+WANDS_PINNED_SHA256 = {
+    "query.csv": "63b61660560fecc33ec490804c7e2b81402ee3e7c31a9cbb5e03736639f68e95",
+    "product.csv": "d993926254572e6eba96c8fd87cc549a17fb91ad3748308036eee4cf92b10ac6",
+    "label.csv": "c11fe81ad62f17f56f316b0ec9630ebe8fbe1393578cb0ca4f05c17253a180ef",
+}
 
 RAW_FILENAMES = {
     "queries": "query.csv",
@@ -128,8 +142,31 @@ def build_wands_dataset(
     raw_dir: str | Path,
     *,
     labels: dict[str, int] | None = None,
+    source_mode: str,
 ) -> RankingDataset:
-    """Прочитать, проверить и очистить WANDS, вернуть общий RankingDataset."""
+    """Прочитать, проверить и очистить WANDS, вернуть общий RankingDataset.
+
+    ``source_mode="pinned"`` требует совпадения SHA256 трёх исходников с
+    закреплённой ревизией; ``"local"`` — явный режим для фикстур и произвольных
+    данных без утверждения о соответствии официальной ревизии.
+    """
+    if source_mode not in WANDS_SOURCE_MODES:
+        raise ValueError(
+            f"source_mode must be one of {WANDS_SOURCE_MODES}, got {source_mode!r}"
+        )
+    hashes = raw_file_sha256(raw_dir)
+    if source_mode == "pinned":
+        mismatches = {
+            name: {"expected": WANDS_PINNED_SHA256[name], "actual": actual}
+            for name, actual in hashes.items()
+            if actual != WANDS_PINNED_SHA256[name]
+        }
+        if mismatches:
+            raise ValueError(
+                "WANDS raw files do not match the pinned revision "
+                f"{WANDS_REVISION}: {mismatches}"
+            )
+
     label_map = dict(WANDS_LABELS if labels is None else labels)
     raw = read_wands_raw(raw_dir)
     queries = raw["queries"]
@@ -293,7 +330,6 @@ def load_wands_tables(
 def download_wands_raw(
     raw_dir: str | Path,
     *,
-    revision: str = WANDS_REVISION,
     force: bool = False,
 ) -> dict[str, str]:
     """Скачать закреплённые файлы WANDS (отдельная явная команда, без сети в тестах)."""
@@ -305,11 +341,17 @@ def download_wands_raw(
         if not path.exists() or force:
             url = (
                 "https://raw.githubusercontent.com/wayfair/WANDS/"
-                f"{revision}/dataset/{filename}"
+                f"{WANDS_REVISION}/dataset/{filename}"
             )
             with urlopen(url) as response:
                 path.write_bytes(response.read())
         hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+        expected = WANDS_PINNED_SHA256[filename]
+        if hashes[filename] != expected:
+            raise ValueError(
+                f"Downloaded {filename} SHA256 {hashes[filename]} does not match "
+                f"pinned revision {WANDS_REVISION} ({expected})"
+            )
     return hashes
 
 
@@ -325,20 +367,20 @@ def raw_file_sha256(raw_dir: str | Path) -> dict[str, str]:
 
 
 def request_splits_checksum(splits: pl.DataFrame) -> str:
-    ordered = splits.select([REQUEST_ID, SPLIT]).sort(REQUEST_ID)
-    lines = [f"{rid}\t{split}" for rid, split in ordered.iter_rows()]
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return splits_checksum(splits)
 
 
 def _manifest_core(
     dataset: RankingDataset,
     cfg,
     raw_hashes: dict[str, str],
+    source_mode: str,
 ) -> dict:
     split_cfg = cfg.data.split
     return {
         "manifest_version": 1,
-        "wands_commit": WANDS_REVISION,
+        "source_mode": source_mode,
+        "wands_commit": WANDS_REVISION if source_mode == "pinned" else None,
         "raw_sha256": raw_hashes,
         "cleaning_rules_version": CLEANING_RULES_VERSION,
         "labels": {str(k): int(v) for k, v in dataset.labels.items()},
@@ -359,6 +401,7 @@ def _manifest_core(
 
 _MANIFEST_COMPARE_KEYS = (
     "manifest_version",
+    "source_mode",
     "wands_commit",
     "raw_sha256",
     "cleaning_rules_version",
@@ -376,8 +419,9 @@ def build_wands_manifest(
     *,
     cfg,
     raw_hashes: dict[str, str],
+    source_mode: str,
 ) -> dict:
-    manifest = _manifest_core(dataset, cfg, raw_hashes)
+    manifest = _manifest_core(dataset, cfg, raw_hashes, source_mode)
     manifest["numpy_version"] = np.__version__
     manifest["row_counts"] = {
         "requests": dataset.requests.height,
@@ -395,11 +439,15 @@ def build_wands_manifest(
 
 
 def _manifest_mismatches(stored: dict, current: dict) -> list[str]:
-    return [
-        key
-        for key in _MANIFEST_COMPARE_KEYS
-        if stored.get(key) != current.get(key)
-    ]
+    mismatches = []
+    for key in _MANIFEST_COMPARE_KEYS:
+        # Старый manifest без source_mode считаем закреплённым (pinned).
+        stored_value = (
+            stored.get(key, "pinned") if key == "source_mode" else stored.get(key)
+        )
+        if stored_value != current.get(key):
+            mismatches.append(key)
+    return mismatches
 
 
 def _validate_saved_splits(splits: pl.DataFrame, dataset: RankingDataset) -> None:
@@ -422,13 +470,18 @@ def load_or_create_wands_splits(
     cfg,
     raw_dir: str | Path,
     processed_dir: str | Path,
+    source_mode: str,
 ) -> pl.DataFrame:
     """Загрузить совместимое разбиение или создать и зафиксировать новое."""
+    if source_mode not in WANDS_SOURCE_MODES:
+        raise ValueError(
+            f"source_mode must be one of {WANDS_SOURCE_MODES}, got {source_mode!r}"
+        )
     processed_dir = Path(processed_dir)
     manifest_path = processed_dir / "manifest.json"
     splits_path = processed_dir / "request_splits.parquet"
     raw_hashes = raw_file_sha256(raw_dir)
-    current = _manifest_core(dataset, cfg, raw_hashes)
+    current = _manifest_core(dataset, cfg, raw_hashes, source_mode)
 
     if manifest_path.exists() or splits_path.exists():
         if not (manifest_path.exists() and splits_path.exists()):
@@ -450,6 +503,16 @@ def load_or_create_wands_splits(
                 "request_splits.parquet не совпадает с контрольной суммой manifest"
             )
         _validate_saved_splits(splits, dataset)
+        # Восстановить недостающие таблицы-снимки после проверки raw и manifest.
+        table_files = (
+            "requests.parquet",
+            "catalog.parquet",
+            "judgments.parquet",
+            "conflicts.parquet",
+        )
+        missing = [name for name in table_files if not (processed_dir / name).exists()]
+        if missing:
+            save_wands_tables(dataset, processed_dir)
         return splits
 
     split_cfg = cfg.data.split
@@ -465,7 +528,7 @@ def load_or_create_wands_splits(
     )
     _validate_saved_splits(splits, dataset)
     manifest = build_wands_manifest(
-        dataset, splits, cfg=cfg, raw_hashes=raw_hashes
+        dataset, splits, cfg=cfg, raw_hashes=raw_hashes, source_mode=source_mode
     )
     processed_dir.mkdir(parents=True, exist_ok=True)
     save_wands_tables(dataset, processed_dir)
@@ -523,12 +586,9 @@ def wands_eda_summary(dataset: RankingDataset) -> dict:
 def _main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="Загрузка исходников WANDS")
     parser.add_argument("--raw-dir", default="data/wands/raw")
-    parser.add_argument("--revision", default=WANDS_REVISION)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
-    hashes = download_wands_raw(
-        args.raw_dir, revision=args.revision, force=args.force
-    )
+    hashes = download_wands_raw(args.raw_dir, force=args.force)
     for filename, digest in hashes.items():
         print(f"{filename} {digest}")
 

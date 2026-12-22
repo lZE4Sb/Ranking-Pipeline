@@ -37,6 +37,7 @@ def _cfg(tmp_path: Path):
     cfg = load_config("configs/wands.yaml")
     cfg.data.raw_dir = str(tmp_path / "raw")
     cfg.data.processed_dir = str(tmp_path / "processed")
+    cfg.data.source_mode = "local"
     return cfg
 
 
@@ -57,7 +58,14 @@ def test_wands_baselines_validation_only_and_outputs(tmp_path):
         assert "per_request" in row
         assert row["k"] == 10 and row["min_label"] is None
 
-    summary = json.loads((out / "validation_baselines_summary.json").read_text(encoding="utf-8"))
+    payload = json.loads((out / "validation_baselines_summary.json").read_text(encoding="utf-8"))
+    assert set(payload) == {"metadata", "records"}
+    metadata = payload["metadata"]
+    assert metadata["debug"] is False
+    assert metadata["split_seed"] == 42
+    assert metadata["split_id"] == prepared.split_id
+    assert metadata["adapter"] == "wands"
+    summary = payload["records"]
     assert len(summary) == len(rows)
     assert all("per_request" not in rec for rec in summary)
 
@@ -78,6 +86,7 @@ def test_integration_wands_baseline_ndcg_reference(tmp_path):
     cfg = load_config("configs/wands.yaml")
     cfg.data.raw_dir = str(root / "data" / "wands" / "raw")
     cfg.data.processed_dir = str(tmp_path / "processed")
+    cfg.data.source_mode = "pinned"
 
     prepared = prepare_dataset(cfg)
     rows = run_baselines(cfg, prepared, output_dir=tmp_path / "out")

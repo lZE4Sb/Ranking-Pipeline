@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -92,13 +93,44 @@ def select_debug_groups(
     )
 
 
+def splits_checksum(splits: pl.DataFrame) -> str:
+    """Контрольная сумма упорядоченного соответствия request_id -> split."""
+    ordered = splits.select([REQUEST_ID, SPLIT]).sort(REQUEST_ID)
+    lines = [f"{rid}\t{split}" for rid, split in ordered.iter_rows()]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def validate_request_splits(requests: pl.DataFrame, splits: pl.DataFrame) -> None:
+    """Общая проверка карты разбиения: уникальность, null, точное совпадение ID."""
+    if REQUEST_ID not in requests.columns:
+        raise ValueError("requests: missing required column 'request_id'")
+    missing_cols = [c for c in (REQUEST_ID, SPLIT) if c not in splits.columns]
+    if missing_cols:
+        raise ValueError(f"splits: missing required columns {missing_cols}")
+    if splits[REQUEST_ID].null_count() or splits[SPLIT].null_count():
+        raise ValueError("splits contain nulls")
+    if splits[REQUEST_ID].n_unique() != splits.height:
+        raise ValueError("splits.request_id must be unique")
+    request_ids = set(requests[REQUEST_ID].to_list())
+    split_ids = set(splits[REQUEST_ID].to_list())
+    if request_ids != split_ids:
+        missing = sorted(request_ids - split_ids)
+        extra = sorted(split_ids - request_ids)
+        raise ValueError(
+            f"splits do not match requests ids: missing={missing[:5]}, extra={extra[:5]}"
+        )
+    if not set(splits[SPLIT].unique().to_list()).issubset(set(SPLIT_NAMES)):
+        raise ValueError("splits contain unknown split names")
+
+
 def validate_split_groups(
     requests: pl.DataFrame,
     splits: pl.DataFrame,
     *,
     group_column: str | None = "query_text",
 ) -> None:
-    """Проверить покрытие запросов и отсутствие разрыва групп между сплитами."""
+    """Проверить карту разбиения и отсутствие разрыва групп между сплитами."""
+    validate_request_splits(requests, splits)
     keyed = _group_keys(requests, group_column)
     merged = keyed.join(splits.select([REQUEST_ID, SPLIT]), on=REQUEST_ID, how="inner")
     if merged.height != requests.height:

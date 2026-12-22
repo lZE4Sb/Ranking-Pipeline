@@ -234,6 +234,27 @@ def test_metrics_reject_bad_inputs():
         recall_at_k(request_ids, predictions, dup_judg, 2)
 
 
+def test_ndcg_rejects_nonfinite_gain_sums():
+    judgments = pl.DataFrame(
+        {
+            "request_id": ["A", "A", "A", "A"],
+            "item_id": ["a", "b", "c", "d"],
+            "label": [1023, 1023, 1023, 1023],
+        },
+        schema=JUDG_SCHEMA,
+    )
+    predictions = pl.DataFrame(
+        {
+            "request_id": ["A", "A", "A", "A"],
+            "item_id": ["a", "b", "c", "d"],
+            "score": [4.0, 3.0, 2.0, 1.0],
+        },
+        schema=PRED_SCHEMA,
+    )
+    with pytest.raises(ValueError, match="overflow"):
+        ndcg_at_k(["A"], predictions, judgments, 4)
+
+
 def test_protocols_are_separate():
     request_ids, predictions, judgments = _manual_example_1()
     full = evaluate_protocol(

@@ -384,13 +384,16 @@ def ndcg_at_k(
     statuses: list[str] = []
     exclusions = {"zero_idcg": 0}
     for rid in ids:
+        dcg = dcg_map.get(rid, 0.0)
         idcg = idcg_map.get(rid, 0.0)
+        if not math.isfinite(dcg) or not math.isfinite(idcg):
+            raise ValueError("NDCG DCG/IDCG sum overflow: non-finite gain sum")
         if idcg == 0.0:
             values.append(None)
             statuses.append("zero_idcg")
             exclusions["zero_idcg"] += 1
         else:
-            values.append(dcg_map.get(rid, 0.0) / idcg)
+            values.append(dcg / idcg)
             statuses.append("scored")
     return _make_result("ndcg", k, None, ids, values, statuses, exclusions)
 
