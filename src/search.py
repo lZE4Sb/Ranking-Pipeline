@@ -16,7 +16,7 @@ import numpy as np
 import polars as pl
 from omegaconf import OmegaConf
 
-from src.data import WANDS_LABELS, build_wands_dataset
+from src.data import WANDS_LABELS, build_wands_dataset, raw_file_sha256
 from src.data.contracts import ITEM_ID, REQUEST_ID
 from src.features import (
     FEATURE_SCHEMA_VERSION,
@@ -30,13 +30,27 @@ from src.ranking import (
     predict_loaded_ranker,
 )
 from src.retrieval.bm25 import (
+    BM25Index,
     build_index,
+    catalog_sha256,
     retrieve,
     score_pairs,
     validate_retrieval_candidates,
 )
 
 SEARCH_STAGES = ("retrieve", "rank", "evaluate", "all")
+REQUEST_COLUMNS = [REQUEST_ID, "query_text"]
+CATALOG_TEXT_COLUMNS = [ITEM_ID, "title"]
+CANDIDATE_COLUMNS = [REQUEST_ID, ITEM_ID, "source", "source_score", "source_rank"]
+SCORE_COLUMNS = [
+    REQUEST_ID,
+    ITEM_ID,
+    "source",
+    "source_score",
+    "source_rank",
+    "ranker_score",
+    "ranker_rank",
+]
 RESULT_COLUMNS = [
     REQUEST_ID,
     ITEM_ID,
@@ -72,6 +86,72 @@ def _frame_checksum(frame: pl.DataFrame, columns: list[str]) -> str:
 
 def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _require_checksum(metadata: dict, key: str):
+    value = metadata.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(
+            f"search run metadata is missing {key}; rerun the search stages "
+            "in a new output directory"
+        )
+    return value
+
+
+def _verify_checksum(
+    frame: pl.DataFrame,
+    columns: list[str],
+    expected: str,
+    filename: str,
+    rerun_stage: str,
+) -> None:
+    actual = _frame_checksum(frame, columns)
+    if actual != expected:
+        raise ValueError(
+            f"{filename} checksum mismatch; rerun stage {rerun_stage!r} "
+            "in a new output directory"
+        )
+
+
+def _check_index_compatible(index: BM25Index, catalog: pl.DataFrame, cfg_retrieval) -> None:
+    expected_sha = catalog_sha256(catalog.select([ITEM_ID, "title"]))
+    expected_ids = tuple(sorted(catalog[ITEM_ID].to_list()))
+    if (
+        not isinstance(index, BM25Index)
+        or index.catalog_sha256 != expected_sha
+        or tuple(index.item_ids) != expected_ids
+        or index.method != str(cfg_retrieval.method)
+        or float(index.k1) != float(cfg_retrieval.k1)
+        or float(index.b) != float(cfg_retrieval.b)
+    ):
+        raise ValueError(
+            "provided BM25 index is incompatible with catalog or retrieval settings"
+        )
+
+
+def _metrics_config_fingerprint(cfg) -> tuple[dict, str]:
+    metrics = cfg.metrics
+    payload = {
+        "ks": [int(k) for k in metrics.ks],
+        "min_label": int(metrics.min_label),
+        "names": [str(name) for name in metrics.names],
+        "protocols": {
+            str(protocol): [str(name) for name in names]
+            for protocol, names in metrics.protocols.items()
+        },
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    return payload, digest
+
+
+def _raw_fingerprint_from_cfg(cfg):
+    try:
+        hashes = raw_file_sha256(Path(cfg.data.raw_dir))
+    except Exception:
+        return None
+    return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _read_json(path: Path) -> dict:
@@ -213,15 +293,18 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         t0 = time.perf_counter()
         index = build_index(prepared.dataset.catalog, cfg.retrieval)
         build_index_sec = time.perf_counter() - t0
+    else:
+        _check_index_compatible(index, prepared.dataset.catalog, cfg.retrieval)
     t0 = time.perf_counter()
     candidates = retrieve(index, val_requests, k=int(cfg.retrieval.k))
     retrieve_sec = time.perf_counter() - t0
     catalog_texts = _load_catalog_texts(prepared, candidates)
 
-    requests_checksum = _frame_checksum(val_requests, [REQUEST_ID, "query_text"])
-    candidates_checksum = _frame_checksum(
-        candidates, [REQUEST_ID, ITEM_ID, "source", "source_score", "source_rank"]
+    requests_checksum = _frame_checksum(val_requests, REQUEST_COLUMNS)
+    catalog_texts_checksum = _frame_checksum(
+        catalog_texts, CATALOG_TEXT_COLUMNS
     )
+    candidates_checksum = _frame_checksum(candidates, CANDIDATE_COLUMNS)
     catalog_checksum = _frame_checksum(
         prepared.dataset.catalog.select([ITEM_ID]), [ITEM_ID]
     )
@@ -242,6 +325,7 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         "raw_fingerprint": prepared.raw_fingerprint,
         "retrieval": _retrieval_metadata(cfg),
         "requests_sha256": requests_checksum,
+        "catalog_texts_sha256": catalog_texts_checksum,
         "candidates_sha256": candidates_checksum,
         "catalog_item_ids_sha256": catalog_checksum,
     }
@@ -267,6 +351,8 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         "retrieval": _retrieval_metadata(cfg),
         "requests_rows": val_requests.height,
         "requests_sha256": requests_checksum,
+        "catalog_texts_rows": catalog_texts.height,
+        "catalog_texts_sha256": catalog_texts_checksum,
         "candidates_rows": candidates.height,
         "candidates_requests": candidates[REQUEST_ID].n_unique(),
         "candidates_sha256": candidates_checksum,
@@ -411,17 +497,7 @@ def _rank_frames(
         "artifact_sha256": artifact_metadata.get("artifact_sha256"),
     }
     metadata["predictions_rows"] = scores.height
-    metadata["scores_sha256"] = _frame_checksum(
-        scores,
-        [
-            REQUEST_ID,
-            ITEM_ID,
-            "source_score",
-            "source_rank",
-            "ranker_score",
-            "ranker_rank",
-        ],
-    )
+    metadata["scores_sha256"] = _frame_checksum(scores, SCORE_COLUMNS)
     timings = dict(metadata.get("timings", {}))
     timings["rank_sec"] = rank_sec
     timings["feature_build_sec"] = feature_build_sec
@@ -483,6 +559,27 @@ def run_rank(
     requests = pl.read_parquet(output_dir / "requests.parquet")
     catalog_texts = pl.read_parquet(output_dir / "catalog_texts.parquet")
     candidates = pl.read_parquet(output_dir / "candidates.parquet")
+    _verify_checksum(
+        requests,
+        REQUEST_COLUMNS,
+        _require_checksum(metadata, "requests_sha256"),
+        "requests.parquet",
+        "retrieve",
+    )
+    _verify_checksum(
+        catalog_texts,
+        CATALOG_TEXT_COLUMNS,
+        _require_checksum(metadata, "catalog_texts_sha256"),
+        "catalog_texts.parquet",
+        "retrieve",
+    )
+    _verify_checksum(
+        candidates,
+        CANDIDATE_COLUMNS,
+        _require_checksum(metadata, "candidates_sha256"),
+        "candidates.parquet",
+        "retrieve",
+    )
     validate_retrieval_candidates(
         candidates, requests, k=int(cfg.retrieval.k), catalog=None
     )
@@ -589,16 +686,19 @@ def rank_custom_candidates(
         "debug": debug,
         "split_seed": int(cfg.general.seed),
         "split_id": loaded.metadata.get("split_id"),
+        "source_mode": str(cfg.data.get("source_mode", "local")),
+        "raw_fingerprint": _raw_fingerprint_from_cfg(cfg),
         "retrieval": _retrieval_metadata(cfg),
         "tokenization_scheme": TOKENIZATION_SCHEME,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "requests_rows": req_df.height,
-        "requests_sha256": _frame_checksum(req_df, [REQUEST_ID, "query_text"]),
-        "candidates_rows": cand_df.height,
-        "candidates_sha256": _frame_checksum(
-            cand_df,
-            [REQUEST_ID, ITEM_ID, "source", "source_score", "source_rank"],
+        "requests_sha256": _frame_checksum(req_df, REQUEST_COLUMNS),
+        "catalog_texts_rows": texts.height,
+        "catalog_texts_sha256": _frame_checksum(
+            texts, CATALOG_TEXT_COLUMNS
         ),
+        "candidates_rows": cand_df.height,
+        "candidates_sha256": _frame_checksum(cand_df, CANDIDATE_COLUMNS),
         "timings": {"build_index_sec": 0.0, "retrieve_sec": 0.0},
         "library_versions": _library_versions(),
     }
@@ -687,9 +787,45 @@ def run_evaluate(
     metadata = _read_json(metadata_path)
     if bool(metadata.get("debug")) != bool(prepared.debug):
         raise ValueError("search run debug mode does not match prepared dataset")
-    if metadata.get("split_id") != prepared.split_id:
-        raise ValueError("search run split_id does not match prepared dataset split")
-    for filename in ("candidates.parquet", "scores.parquet"):
+    for field_name, expected in (
+        ("adapter", prepared.adapter),
+        ("task", prepared.task),
+        ("split_seed", int(prepared.split_seed)),
+        ("split_id", prepared.split_id),
+        ("source_mode", prepared.source_mode),
+        ("raw_fingerprint", prepared.raw_fingerprint),
+    ):
+        if metadata.get(field_name) != expected:
+            raise ValueError(
+                f"search run {field_name} does not match prepared dataset; "
+                "rerun search in a new output directory"
+            )
+    current_retrieval = _retrieval_metadata(cfg)
+    if metadata.get("retrieval") != current_retrieval:
+        raise ValueError(
+            "retrieval parameters differ from saved search run; "
+            "rerun retrieve and rank in a new output directory"
+        )
+    if metadata.get("tokenization_scheme") != TOKENIZATION_SCHEME or metadata.get(
+        "feature_schema_version"
+    ) != FEATURE_SCHEMA_VERSION:
+        raise ValueError(
+            "tokenization/feature schema differs from saved search run; "
+            "rerun in a new output directory"
+        )
+    for key in (
+        "requests_sha256",
+        "catalog_texts_sha256",
+        "candidates_sha256",
+        "scores_sha256",
+    ):
+        _require_checksum(metadata, key)
+    for filename in (
+        "requests.parquet",
+        "catalog_texts.parquet",
+        "candidates.parquet",
+        "scores.parquet",
+    ):
         if not (output_dir / filename).exists():
             raise FileNotFoundError(
                 f"Для стадии evaluate не хватает {filename}; выполните retrieve и rank"
@@ -714,16 +850,70 @@ def run_evaluate(
     )
     candidates = pl.read_parquet(output_dir / "candidates.parquet")
     saved_requests = pl.read_parquet(output_dir / "requests.parquet")
+    catalog_texts = pl.read_parquet(output_dir / "catalog_texts.parquet")
+    scores = pl.read_parquet(output_dir / "scores.parquet")
+    _verify_checksum(
+        saved_requests,
+        REQUEST_COLUMNS,
+        metadata["requests_sha256"],
+        "requests.parquet",
+        "retrieve",
+    )
+    _verify_checksum(
+        catalog_texts,
+        CATALOG_TEXT_COLUMNS,
+        metadata["catalog_texts_sha256"],
+        "catalog_texts.parquet",
+        "retrieve",
+    )
+    _verify_checksum(
+        candidates,
+        CANDIDATE_COLUMNS,
+        metadata["candidates_sha256"],
+        "candidates.parquet",
+        "retrieve",
+    )
+    _verify_checksum(
+        scores,
+        SCORE_COLUMNS,
+        metadata["scores_sha256"],
+        "scores.parquet",
+        "rank",
+    )
     validate_retrieval_candidates(
         candidates,
         saved_requests,
         k=int(cfg.retrieval.k),
         catalog=prepared.dataset.catalog,
     )
-    scores = pl.read_parquet(output_dir / "scores.parquet")
+    candidate_base = candidates.select(CANDIDATE_COLUMNS).sort([REQUEST_ID, ITEM_ID])
+    score_base = scores.select(CANDIDATE_COLUMNS).sort([REQUEST_ID, ITEM_ID])
+    if candidate_base.height != score_base.height or not candidate_base.equals(
+        score_base
+    ):
+        raise ValueError(
+            "scores.parquet does not match candidates.parquet; rerun rank stage"
+        )
+    expected_order = (
+        scores.sort(
+            [REQUEST_ID, "ranker_score", ITEM_ID],
+            descending=[False, True, False],
+            maintain_order=True,
+        )
+        .with_columns(
+            pl.col(ITEM_ID).cum_count().over(REQUEST_ID).cast(pl.Int64).alias("rank_expected")
+        )
+        .select([REQUEST_ID, ITEM_ID, "ranker_rank", "rank_expected"])
+    )
+    if not expected_order["ranker_rank"].equals(expected_order["rank_expected"]):
+        raise ValueError(
+            "ranker_rank does not match sorting by ranker_score/item_id; rerun rank stage"
+        )
 
     if index is None:
         index = build_index(prepared.dataset.catalog, cfg.retrieval)
+    else:
+        _check_index_compatible(index, prepared.dataset.catalog, cfg.retrieval)
 
     ks = list(cfg.metrics.ks)
     min_label = cfg.metrics.min_label
@@ -845,12 +1035,40 @@ def run_evaluate(
             "recall10_degraded": degraded,
         }
 
+    metrics_payload, metrics_sha = _metrics_config_fingerprint(cfg)
+    evaluation_descriptor = {
+        "run_id": metadata.get("run_id"),
+        "retrieve_run_id": metadata.get("retrieve_run_id"),
+        "rank_run_id": metadata.get("rank_run_id"),
+        "split_id": metadata.get("split_id"),
+        "debug": debug,
+        "scores_sha256": metadata.get("scores_sha256"),
+        "candidates_sha256": metadata.get("candidates_sha256"),
+        "requests_sha256": metadata.get("requests_sha256"),
+        "catalog_texts_sha256": metadata.get("catalog_texts_sha256"),
+        "retrieval": current_retrieval,
+        "metrics": metrics_payload,
+        "metrics_sha256": metrics_sha,
+        "ranker_artifact_sha256": metadata["ranker"].get("artifact_sha256"),
+        "raw_fingerprint": prepared.raw_fingerprint,
+        "source_mode": prepared.source_mode,
+    }
+    evaluation_id = hashlib.sha256(
+        json.dumps(evaluation_descriptor, sort_keys=True).encode("utf-8")
+    ).hexdigest()
     metadata = dict(metadata)
     stages = list(metadata.get("stages", []))
     if "evaluate" not in stages:
         stages.append("evaluate")
     metadata["stages"] = stages
     metadata["evaluate_timings"] = {}
+    metadata["evaluation"] = {
+        "evaluation_id": evaluation_id,
+        "metrics_sha256": metrics_sha,
+        "scores_sha256": metadata.get("scores_sha256"),
+        "ranker_artifact_sha256": metadata["ranker"].get("artifact_sha256"),
+        "stale": False,
+    }
     staging = _staging_dir(output_dir)
     try:
         jp_dir = staging / "judged_pool"
@@ -868,6 +1086,8 @@ def run_evaluate(
                     "split_id": metadata.get("split_id"),
                     "debug": debug,
                     "min_label": min_label,
+                    "evaluation_id": evaluation_id,
+                    "metrics_sha256": metrics_sha,
                 },
                 "records": judged_pool_records,
             },
@@ -888,6 +1108,8 @@ def run_evaluate(
                     "split_id": metadata.get("split_id"),
                     "debug": debug,
                     "min_label": min_label,
+                    "evaluation_id": evaluation_id,
+                    "metrics_sha256": metrics_sha,
                 },
                 "records": full_records,
                 "recall_analysis": recall_analysis,

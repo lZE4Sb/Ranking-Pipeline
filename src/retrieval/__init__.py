@@ -3,6 +3,7 @@
 from src.retrieval.bm25 import (
     BM25Index,
     build_index,
+    catalog_sha256,
     retrieve,
     score_pairs,
     validate_retrieval_candidates,
@@ -11,6 +12,7 @@ from src.retrieval.bm25 import (
 __all__ = [
     "BM25Index",
     "build_index",
+    "catalog_sha256",
     "retrieve",
     "score_pairs",
     "validate_retrieval_candidates",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -35,7 +36,14 @@ class BM25Index:
     method: str
     k1: float
     b: float
+    catalog_sha256: str
     tokenization_scheme: str = TOKENIZATION_SCHEME
+
+
+def catalog_sha256(catalog: pl.DataFrame) -> str:
+    ordered = catalog.select([ITEM_ID, "title"]).sort(ITEM_ID)
+    lines = [f"{iid}\t{title}" for iid, title in ordered.iter_rows()]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def _import_bm25s():
@@ -116,6 +124,7 @@ def build_index(catalog: pl.DataFrame, cfg_retrieval) -> BM25Index:
         method=method,
         k1=k1,
         b=b,
+        catalog_sha256=catalog_sha256(ordered),
     )
 
 
