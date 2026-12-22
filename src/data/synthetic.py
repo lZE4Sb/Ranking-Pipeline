@@ -2,22 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
 import polars as pl
 
+from src.data.dataset import RankingDataset
+
 DEFAULT_LABELS = {"Irrelevant": 0, "Partial": 1, "Exact": 2}
-
-
-@dataclass(frozen=True)
-class SyntheticDataset:
-    requests: pl.DataFrame
-    catalog: pl.DataFrame
-    candidates: pl.DataFrame
-    judgments: pl.DataFrame
-    labels: dict[str, int]
+SyntheticDataset = RankingDataset
 
 
 def make_synthetic_dataset(seed: int = 42) -> SyntheticDataset:
@@ -101,7 +94,7 @@ def make_synthetic_dataset(seed: int = 42) -> SyntheticDataset:
         }
     )
 
-    return SyntheticDataset(
+    return RankingDataset(
         requests=requests,
         catalog=catalog,
         candidates=candidates,

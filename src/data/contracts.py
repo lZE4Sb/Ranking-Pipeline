@@ -91,7 +91,9 @@ def validate_catalog(catalog: pl.DataFrame, *, require_title: bool = True) -> No
         raise ValueError("catalog.item_id must be unique")
     if require_title:
         _require_columns(catalog, ["title"], "catalog")
+        _require_string(catalog, "title", "catalog")
         _require_no_nulls(catalog, ["title"], "catalog")
+        _require_non_empty(catalog, ["title"], "catalog")
 
 
 def validate_candidates(

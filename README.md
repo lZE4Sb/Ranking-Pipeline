@@ -26,6 +26,31 @@ baseline-оценки.
 - `pyproject.toml` — минимальные зависимости кода и метаданные проекта;
   не задаёт менеджер окружения.
 
+## Данные WANDS
+
+Используется закреплённая ревизия Wayfair WANDS
+`3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5`
+(описание и цитирование:
+[WANDS README](https://github.com/wayfair/WANDS/blob/3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5/README.md)).
+
+Исходные TSV-файлы (`query.csv`, `product.csv`, `label.csv`) лежат локально в
+`data/wands/raw/`, очищенные таблицы и разбиение — в `data/wands/processed/`;
+каталоги `data/` и `outputs/` в Git не коммитятся. Загрузка выполняется отдельной
+командой, без обращения к сети в тестах и обычном запуске:
+
+```powershell
+$rev = "3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5"
+$dir = "data/wands/raw"
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+foreach ($file in "query.csv", "product.csv", "label.csv") {
+    $out = Join-Path $dir $file
+    if (-not (Test-Path $out)) {
+        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/wayfair/WANDS/$rev/dataset/$file" -OutFile $out
+    }
+    Get-FileHash -Path $out -Algorithm SHA256
+}
+```
+
 ## Установка
 
 Все команды выполняются из корня репозитория. Окружение создаётся один раз из

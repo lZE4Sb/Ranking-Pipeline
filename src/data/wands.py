@@ -1,0 +1,327 @@
+"""Адаптер датасета Wayfair WANDS (закреплённая ревизия)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+from pathlib import Path
+from urllib.request import urlopen
+
+import polars as pl
+
+from src.data.contracts import (
+    ITEM_ID,
+    LABEL,
+    REQUEST_ID,
+    validate_catalog,
+    validate_judgments,
+    validate_requests,
+)
+from src.data.dataset import RankingDataset
+
+WANDS_REVISION = "3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5"
+WANDS_LABELS = {"Irrelevant": 0, "Partial": 1, "Exact": 2}
+CLEANING_RULES_VERSION = "wands-clean-v1"
+
+RAW_FILENAMES = {
+    "queries": "query.csv",
+    "products": "product.csv",
+    "labels": "label.csv",
+}
+RAW_COLUMNS = {
+    "queries": ["query_id", "query", "query_class"],
+    "products": [
+        "product_id",
+        "product_name",
+        "product_class",
+        "category hierarchy",
+        "product_description",
+        "product_features",
+        "rating_count",
+        "average_rating",
+        "review_count",
+    ],
+    "labels": ["id", "query_id", "product_id", "label"],
+}
+NUMERIC_PRODUCT_COLUMNS = ["rating_count", "average_rating", "review_count"]
+
+
+def _example(df: pl.DataFrame, columns: list[str] | None = None, limit: int = 3):
+    cols = columns or list(df.columns)
+
+    def shorten(value):
+        if isinstance(value, str) and len(value) > 80:
+            return value[:77] + "..."
+        return value
+
+    rows = df.select(cols).head(limit).to_dicts()
+    return [{key: shorten(value) for key, value in row.items()} for row in rows]
+
+
+def _require_columns(df: pl.DataFrame, columns: list[str], table: str) -> None:
+    missing = [col for col in columns if col not in df.columns]
+    if missing:
+        raise ValueError(f"{table}: отсутствуют обязательные колонки {missing}")
+
+
+def _require_string(df: pl.DataFrame, col: str, table: str) -> None:
+    dtype = df.schema[col]
+    if dtype != pl.String:
+        raise TypeError(f"{table}.{col} должен быть строкой, получено {dtype}")
+
+
+def _check_key(df: pl.DataFrame, col: str, table: str, *, unique: bool = False) -> None:
+    _require_string(df, col, table)
+    bad = df.filter(pl.col(col).is_null() | (pl.col(col).str.strip_chars() == ""))
+    if bad.height:
+        raise ValueError(
+            f"{table}: пустые или null значения в {col}; пример: {_example(bad, [col])}"
+        )
+    if unique and df[col].n_unique() != df.height:
+        dup = df.filter(pl.col(col).is_duplicated())
+        raise ValueError(
+            f"{table}: дублирующиеся значения в {col}; пример: {_example(dup, [col])}"
+        )
+
+
+def _require_non_empty_text(df: pl.DataFrame, col: str, table: str) -> None:
+    _require_string(df, col, table)
+    bad = df.filter(pl.col(col).is_null() | (pl.col(col).str.strip_chars() == ""))
+    if bad.height:
+        raise ValueError(
+            f"{table}: пустые значения в {col}; пример: {_example(bad, [col])}"
+        )
+
+
+def read_wands_raw(raw_dir: str | Path) -> dict[str, pl.DataFrame]:
+    """Прочитать три TSV-файла WANDS без преобразования ID в числа."""
+    raw_dir = Path(raw_dir)
+    tables: dict[str, pl.DataFrame] = {}
+    for key, filename in RAW_FILENAMES.items():
+        path = raw_dir / filename
+        if not path.exists():
+            raise FileNotFoundError(f"Не найден исходный файл WANDS: {path}")
+        tables[key] = pl.read_csv(path, separator="\t", infer_schema=False)
+    return tables
+
+
+def _numeric_series(products: pl.DataFrame, col: str) -> pl.Series:
+    cleaned = (
+        pl.when(pl.col(col).is_null() | (pl.col(col).str.strip_chars() == ""))
+        .then(None)
+        .otherwise(pl.col(col).str.strip_chars())
+    )
+    parsed = products.select(cleaned.cast(pl.Float64, strict=False).alias(col))[col]
+    bad = products.filter(cleaned.is_not_null() & parsed.is_null())
+    if bad.height:
+        raise ValueError(
+            f"products.{col}: не удалось привести к Float64; "
+            f"пример: {_example(bad, ['product_id', col])}"
+        )
+    return parsed
+
+
+def build_wands_dataset(
+    raw_dir: str | Path,
+    *,
+    labels: dict[str, int] | None = None,
+) -> RankingDataset:
+    """Прочитать, проверить и очистить WANDS, вернуть общий RankingDataset."""
+    label_map = dict(WANDS_LABELS if labels is None else labels)
+    raw = read_wands_raw(raw_dir)
+    queries = raw["queries"]
+    products = raw["products"]
+    raw_labels = raw["labels"]
+
+    for key, frame in (("queries", queries), ("products", products), ("labels", raw_labels)):
+        _require_columns(frame, RAW_COLUMNS[key], key)
+
+    # Проверки до удаления строк.
+    _check_key(queries, "query_id", "queries", unique=True)
+    _require_non_empty_text(queries, "query", "queries")
+    _check_key(products, "product_id", "products", unique=True)
+    _require_non_empty_text(products, "product_name", "products")
+
+    _check_key(raw_labels, "id", "labels")
+    _check_key(raw_labels, "query_id", "labels")
+    _check_key(raw_labels, "product_id", "labels")
+
+    allowed_text_labels = list(label_map.keys())
+    bad_labels = raw_labels.filter(
+        pl.col("label").is_null() | ~pl.col("label").is_in(allowed_text_labels)
+    )
+    if bad_labels.height:
+        raise ValueError(
+            "labels: недопустимые текстовые метки; "
+            f"пример: {_example(bad_labels, ['id', 'query_id', 'product_id', 'label'])}"
+        )
+
+    lost_queries = raw_labels.join(
+        queries.select("query_id"), on="query_id", how="anti"
+    )
+    if lost_queries.height:
+        raise ValueError(
+            "labels: ссылки на неизвестные query_id; "
+            f"пример: {_example(lost_queries, ['id', 'query_id', 'product_id', 'label'])}"
+        )
+    lost_products = raw_labels.join(
+        products.select("product_id"), on="product_id", how="anti"
+    )
+    if lost_products.height:
+        raise ValueError(
+            "labels: ссылки на неизвестные product_id; "
+            f"пример: {_example(lost_products, ['id', 'query_id', 'product_id', 'label'])}"
+        )
+
+    # Конфликты: пара с несколькими разными метками исключается целиком.
+    pair_stats = raw_labels.group_by(["query_id", "product_id"]).agg(
+        pl.len().alias("n_rows"),
+        pl.col("label").n_unique().alias("n_labels"),
+    )
+    conflict_pairs = pair_stats.filter(pl.col("n_labels") > 1).select(
+        ["query_id", "product_id"]
+    )
+    conflicts = (
+        raw_labels.join(conflict_pairs, on=["query_id", "product_id"], how="semi")
+        .sort(["query_id", "product_id", "id"])
+    )
+
+    clean_raw = raw_labels.join(
+        conflict_pairs, on=["query_id", "product_id"], how="anti"
+    )
+    clean_raw = (
+        clean_raw.sort(["query_id", "product_id", "id"])
+        .unique(subset=["query_id", "product_id"], keep="first", maintain_order=True)
+    )
+
+    requests = queries.select(
+        [
+            pl.col("query_id").alias(REQUEST_ID),
+            pl.col("query").alias("query_text"),
+            pl.col("query_class"),
+        ]
+    ).sort(REQUEST_ID)
+
+    catalog = products
+    for col in NUMERIC_PRODUCT_COLUMNS:
+        catalog = catalog.with_columns(_numeric_series(products, col))
+    catalog = catalog.select(
+        [
+            pl.col("product_id").alias(ITEM_ID),
+            pl.col("product_name").alias("title"),
+            pl.col("product_class"),
+            pl.col("category hierarchy").alias("category_hierarchy"),
+            pl.col("product_description"),
+            pl.col("product_features"),
+            *NUMERIC_PRODUCT_COLUMNS,
+        ]
+    ).sort(ITEM_ID)
+
+    judgments = (
+        clean_raw.select(
+            [
+                pl.col("query_id").alias(REQUEST_ID),
+                pl.col("product_id").alias(ITEM_ID),
+                pl.col("label")
+                .replace_strict(label_map, return_dtype=pl.Int64)
+                .alias(LABEL),
+            ]
+        )
+        .sort([REQUEST_ID, ITEM_ID])
+    )
+
+    validate_requests(requests, require_query_text=True)
+    validate_catalog(catalog, require_title=True)
+    validate_judgments(judgments, requests, label_map.values(), catalog)
+
+    return RankingDataset(
+        requests=requests,
+        catalog=catalog,
+        candidates=None,
+        judgments=judgments,
+        labels=label_map,
+        conflicts=conflicts,
+    )
+
+
+def judged_pool_pairs(dataset: RankingDataset) -> pl.DataFrame:
+    """Ключи размеченных пар для judged_pool (без дублирования таблицы)."""
+    return dataset.judgments.select([REQUEST_ID, ITEM_ID])
+
+
+def save_wands_tables(
+    dataset: RankingDataset, processed_dir: str | Path
+) -> dict[str, Path]:
+    processed_dir = Path(processed_dir)
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    frames = {
+        "requests": dataset.requests,
+        "catalog": dataset.catalog,
+        "judgments": dataset.judgments,
+    }
+    if dataset.conflicts is not None:
+        frames["conflicts"] = dataset.conflicts
+    paths: dict[str, Path] = {}
+    for name, frame in frames.items():
+        path = processed_dir / f"{name}.parquet"
+        frame.write_parquet(path)
+        paths[name] = path
+    return paths
+
+
+def load_wands_tables(
+    processed_dir: str | Path,
+    *,
+    labels: dict[str, int] | None = None,
+) -> RankingDataset:
+    processed_dir = Path(processed_dir)
+    read = lambda name: pl.read_parquet(processed_dir / f"{name}.parquet")
+    conflicts_path = processed_dir / "conflicts.parquet"
+    return RankingDataset(
+        requests=read("requests"),
+        catalog=read("catalog"),
+        candidates=None,
+        judgments=read("judgments"),
+        labels=dict(WANDS_LABELS if labels is None else labels),
+        conflicts=pl.read_parquet(conflicts_path) if conflicts_path.exists() else None,
+    )
+
+
+def download_wands_raw(
+    raw_dir: str | Path,
+    *,
+    revision: str = WANDS_REVISION,
+    force: bool = False,
+) -> dict[str, str]:
+    """Скачать закреплённые файлы WANDS (отдельная явная команда, без сети в тестах)."""
+    raw_dir = Path(raw_dir)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    for filename in RAW_FILENAMES.values():
+        path = raw_dir / filename
+        if not path.exists() or force:
+            url = (
+                "https://raw.githubusercontent.com/wayfair/WANDS/"
+                f"{revision}/dataset/{filename}"
+            )
+            with urlopen(url) as response:
+                path.write_bytes(response.read())
+        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def _main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Загрузка исходников WANDS")
+    parser.add_argument("--raw-dir", default="data/wands/raw")
+    parser.add_argument("--revision", default=WANDS_REVISION)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args(argv)
+    hashes = download_wands_raw(
+        args.raw_dir, revision=args.revision, force=args.force
+    )
+    for filename, digest in hashes.items():
+        print(f"{filename} {digest}")
+
+
+if __name__ == "__main__":
+    _main()
