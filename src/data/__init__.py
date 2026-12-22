@@ -12,7 +12,12 @@ from src.data.contracts import (
     validate_vectors,
 )
 from src.data.dataset import RankingDataset
-from src.data.splits import assign_splits, attach_split
+from src.data.splits import (
+    assign_splits,
+    attach_split,
+    select_debug_groups,
+    validate_split_groups,
+)
 from src.data.synthetic import (
     DEFAULT_LABELS,
     SyntheticDataset,
@@ -24,10 +29,14 @@ from src.data.wands import (
     WANDS_LABELS,
     WANDS_REVISION,
     build_wands_dataset,
+    build_wands_manifest,
     judged_pool_pairs,
+    load_or_create_wands_splits,
     load_wands_tables,
     read_wands_raw,
+    request_splits_checksum,
     save_wands_tables,
+    wands_eda_summary,
 )
 
 __all__ = [
@@ -37,11 +46,18 @@ __all__ = [
     "WANDS_LABELS",
     "WANDS_REVISION",
     "assign_splits",
+    "attach_split",
     "build_wands_dataset",
+    "build_wands_manifest",
     "judged_pool_pairs",
+    "load_or_create_wands_splits",
     "load_wands_tables",
     "read_wands_raw",
+    "request_splits_checksum",
     "save_wands_tables",
+    "select_debug_groups",
+    "validate_split_groups",
+    "wands_eda_summary",
     "attach_split",
     "filter_history",
     "make_history_fixture",

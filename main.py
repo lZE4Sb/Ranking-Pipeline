@@ -11,9 +11,13 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 from src.baselines import make_baseline
 from src.data import (
     DEFAULT_LABELS,
+    WANDS_LABELS,
     assign_splits,
     attach_split,
+    build_wands_dataset,
+    load_or_create_wands_splits,
     make_synthetic_dataset,
+    select_debug_groups,
     validate_dataset,
 )
 from src.env import seed_everything
@@ -82,6 +86,14 @@ def _validate_data(root: DictConfig) -> None:
             f"adapter/task combination {adapter!r}/{task!r} is not implemented; "
             f"supported: {sorted(supported)}"
         )
+
+    if adapter == "wands":
+        for field_name in ("raw_dir", "processed_dir"):
+            value = _field(data, f"data.{field_name}")
+            if type(value) is not str or not value.strip():
+                raise TypeError(
+                    f"data.{field_name} must be a non-empty str, got {value!r}"
+                )
 
     labels = _field(data, "data.labels")
     if not isinstance(labels, DictConfig) or len(labels) == 0:
@@ -164,7 +176,13 @@ def _validate_metrics(root: DictConfig) -> None:
         raise TypeError(
             f"metrics.protocols must be a mapping, got {type(protocols).__name__}"
         )
+    adapter = root["data"]["adapter"]
     for protocol, metric_list in protocols.items():
+        if protocol == "full_catalog" and adapter == "wands":
+            raise ValueError(
+                "protocol 'full_catalog' is not available for wands "
+                "without a candidate source"
+            )
         if protocol not in PROTOCOL_METRICS:
             raise ValueError(
                 f"metrics.protocols contains unknown protocol {protocol!r}"
@@ -209,11 +227,44 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
     adapter = data_cfg.adapter
     task = data_cfg.task
 
+    labels = {str(name): data_cfg.labels[name] for name in data_cfg.labels}
+    if adapter == "wands":
+        if task != "search":
+            raise NotImplementedError(
+                f"adapter/task combination {adapter!r}/{task!r} is not implemented"
+            )
+        if labels != WANDS_LABELS:
+            raise ValueError(
+                f"wands labels must match WANDS_LABELS {WANDS_LABELS}, got {labels}"
+            )
+        raw_dir = Path(data_cfg.raw_dir)
+        processed_dir = Path(data_cfg.processed_dir)
+        dataset = build_wands_dataset(raw_dir, labels=labels)
+        splits = load_or_create_wands_splits(
+            dataset, cfg=cfg, raw_dir=raw_dir, processed_dir=processed_dir
+        )
+        if debug:
+            splits = select_debug_groups(
+                dataset.requests,
+                splits,
+                seed=seed,
+                debug_fraction=data_cfg.split.debug_fraction,
+                group_column="query_text",
+            )
+        judgments = attach_split(dataset.judgments, splits)
+        return PreparedDataset(
+            adapter=adapter,
+            task=task,
+            dataset=dataset,
+            request_splits=splits,
+            candidates=None,
+            judgments=judgments,
+        )
+
     if adapter != "synthetic" or task != "search":
         raise NotImplementedError(
             f"adapter/task combination {adapter!r}/{task!r} is not implemented"
         )
-    labels = {str(name): data_cfg.labels[name] for name in data_cfg.labels}
     if labels != DEFAULT_LABELS:
         raise ValueError(
             f"synthetic labels must match DEFAULT_LABELS {DEFAULT_LABELS}, got {labels}"
@@ -254,7 +305,18 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
 
 
 def summarize_dataset(prepared: PreparedDataset) -> dict:
-    """Вернуть сводку по сплитам датасета (для synthetic — с диагностикой)."""
+    """Вернуть сводку по сплитам датасета (synthetic — с диагностикой, wands — структурную)."""
+    if prepared.adapter == "wands":
+        summary = {}
+        for name in ("train", "validation", "test"):
+            req = prepared.request_splits.filter(pl.col("split") == name)
+            judg = prepared.judgments.filter(pl.col("split") == name)
+            summary[name] = {
+                "requests": req.height,
+                "judged_pairs": judg.height,
+            }
+        return {"adapter": "wands", "summary": summary}
+
     if prepared.adapter != "synthetic":
         raise NotImplementedError(f"summarize is not implemented for {prepared.adapter!r}")
 
@@ -430,21 +492,29 @@ def main(argv=None) -> None:
 
     prepared = prepare_dataset(cfg)
     result = summarize_dataset(prepared)
-    print("synthetic split summary:")
-    for name, counts in result["summary"].items():
-        print(
-            f"  {name}: requests={counts['requests']} "
-            f"candidates={counts['candidates']} judgments={counts['judgments']} "
-            f"empty_outputs={counts['empty_outputs']} "
-            f"missed_positives={counts['missed_positives']}"
-        )
-    example = result["empty_with_positive"]
-    if example is not None:
-        print(
-            "example empty output with positive judgment: "
-            f"request_id={example['request_id']} split={example['split']} "
-            f"positive_items={example['positive_items']}"
-        )
+    if prepared.adapter == "synthetic":
+        print("synthetic split summary:")
+        for name, counts in result["summary"].items():
+            print(
+                f"  {name}: requests={counts['requests']} "
+                f"candidates={counts['candidates']} judgments={counts['judgments']} "
+                f"empty_outputs={counts['empty_outputs']} "
+                f"missed_positives={counts['missed_positives']}"
+            )
+        example = result["empty_with_positive"]
+        if example is not None:
+            print(
+                "example empty output with positive judgment: "
+                f"request_id={example['request_id']} split={example['split']} "
+                f"positive_items={example['positive_items']}"
+            )
+    else:
+        print("wands split summary:")
+        for name, counts in result["summary"].items():
+            print(
+                f"  {name}: requests={counts['requests']} "
+                f"judged_pairs={counts['judged_pairs']}"
+            )
 
     print("baseline summary:")
     for row in run_baselines(cfg, prepared):

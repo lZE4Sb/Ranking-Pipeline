@@ -50,6 +50,68 @@ def _allocate_counts(n: int, fractions: dict[str, float]) -> dict[str, int]:
     return counts
 
 
+def select_debug_groups(
+    requests: pl.DataFrame,
+    base_splits: pl.DataFrame,
+    *,
+    seed: int,
+    debug_fraction: float = 0.1,
+    group_column: str | None = "query_text",
+) -> pl.DataFrame:
+    """Оставить в каждом сплите целые группы по debug_fraction."""
+    if not math.isfinite(debug_fraction) or not 0 < debug_fraction <= 1:
+        raise ValueError(f"debug_fraction must be in (0, 1], got {debug_fraction}")
+    if REQUEST_ID not in requests.columns:
+        raise ValueError("requests: missing required column 'request_id'")
+    if REQUEST_ID not in base_splits.columns or SPLIT not in base_splits.columns:
+        raise ValueError("base_splits must contain columns 'request_id' and 'split'")
+    if base_splits[REQUEST_ID].n_unique() != base_splits.height:
+        raise ValueError("base_splits.request_id must be unique")
+
+    keyed = _group_keys(requests, group_column)
+    merged = keyed.join(
+        base_splits.select([REQUEST_ID, SPLIT]), on=REQUEST_ID, how="left"
+    )
+    if merged[SPLIT].null_count() > 0:
+        raise ValueError("base_splits does not cover all requests")
+
+    debug_rng = np.random.default_rng(seed + 1)
+    kept_keys: list[str] = []
+    for name in SPLIT_NAMES:
+        groups = sorted(
+            merged.filter(pl.col(SPLIT) == name)[GROUP_KEY].unique().to_list()
+        )
+        if not groups:
+            continue
+        keep = min(len(groups), max(1, round(len(groups) * debug_fraction)))
+        order = debug_rng.permutation(len(groups))
+        kept_keys.extend(groups[i] for i in order[:keep])
+    kept = set(kept_keys)
+    return merged.filter(pl.col(GROUP_KEY).is_in(sorted(kept))).select(
+        [REQUEST_ID, SPLIT]
+    )
+
+
+def validate_split_groups(
+    requests: pl.DataFrame,
+    splits: pl.DataFrame,
+    *,
+    group_column: str | None = "query_text",
+) -> None:
+    """Проверить покрытие запросов и отсутствие разрыва групп между сплитами."""
+    keyed = _group_keys(requests, group_column)
+    merged = keyed.join(splits.select([REQUEST_ID, SPLIT]), on=REQUEST_ID, how="inner")
+    if merged.height != requests.height:
+        raise ValueError("splits do not cover all requests exactly once")
+    broken = (
+        merged.group_by(GROUP_KEY)
+        .agg(pl.col(SPLIT).n_unique().alias("n_splits"))
+        .filter(pl.col("n_splits") > 1)
+    )
+    if broken.height:
+        raise ValueError("groups are split across multiple splits")
+
+
 def assign_splits(
     requests: pl.DataFrame,
     *,
@@ -105,21 +167,12 @@ def assign_splits(
     result = keyed.join(key_split, on=GROUP_KEY, how="left").select([REQUEST_ID, SPLIT])
 
     if debug:
-        merged = keyed.join(result, on=REQUEST_ID, how="left")
-        debug_rng = np.random.default_rng(seed + 1)
-        kept_keys: list[str] = []
-        for name in SPLIT_NAMES:
-            groups = sorted(
-                merged.filter(pl.col(SPLIT) == name)[GROUP_KEY].unique().to_list()
-            )
-            if not groups:
-                continue
-            keep = min(len(groups), max(1, round(len(groups) * debug_fraction)))
-            order = debug_rng.permutation(len(groups))
-            kept_keys.extend(groups[i] for i in order[:keep])
-        kept = set(kept_keys)
-        result = merged.filter(pl.col(GROUP_KEY).is_in(sorted(kept))).select(
-            [REQUEST_ID, SPLIT]
+        result = select_debug_groups(
+            requests,
+            result,
+            seed=seed,
+            debug_fraction=debug_fraction,
+            group_column=group_column,
         )
 
     return result

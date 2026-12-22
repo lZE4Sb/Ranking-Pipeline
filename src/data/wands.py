@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 from urllib.request import urlopen
 
+import numpy as np
 import polars as pl
 
 from src.data.contracts import (
@@ -18,6 +20,7 @@ from src.data.contracts import (
     validate_requests,
 )
 from src.data.dataset import RankingDataset
+from src.data.splits import SPLIT, SPLIT_NAMES, assign_splits, validate_split_groups
 
 WANDS_REVISION = "3b74dcf4ba29ab8ff3e6a50b5b09fc627cb882b5"
 WANDS_LABELS = {"Irrelevant": 0, "Partial": 1, "Exact": 2}
@@ -308,6 +311,213 @@ def download_wands_raw(
                 path.write_bytes(response.read())
         hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
     return hashes
+
+
+def raw_file_sha256(raw_dir: str | Path) -> dict[str, str]:
+    raw_dir = Path(raw_dir)
+    hashes: dict[str, str] = {}
+    for filename in RAW_FILENAMES.values():
+        path = raw_dir / filename
+        if not path.exists():
+            raise FileNotFoundError(f"Не найден исходный файл WANDS: {path}")
+        hashes[filename] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashes
+
+
+def request_splits_checksum(splits: pl.DataFrame) -> str:
+    ordered = splits.select([REQUEST_ID, SPLIT]).sort(REQUEST_ID)
+    lines = [f"{rid}\t{split}" for rid, split in ordered.iter_rows()]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _manifest_core(
+    dataset: RankingDataset,
+    cfg,
+    raw_hashes: dict[str, str],
+) -> dict:
+    split_cfg = cfg.data.split
+    return {
+        "manifest_version": 1,
+        "wands_commit": WANDS_REVISION,
+        "raw_sha256": raw_hashes,
+        "cleaning_rules_version": CLEANING_RULES_VERSION,
+        "labels": {str(k): int(v) for k, v in dataset.labels.items()},
+        "seed": int(cfg.general.seed),
+        "split_fractions": {
+            "train": float(split_cfg.train_fraction),
+            "validation": float(split_cfg.validation_fraction),
+            "test": float(split_cfg.test_fraction),
+        },
+        "debug_fraction": float(split_cfg.debug_fraction),
+        "normalization": "strip+lower",
+        "algorithm": (
+            "assign_splits; group_column=query_text; sorted_keys; "
+            "numpy.random.default_rng(seed)"
+        ),
+    }
+
+
+_MANIFEST_COMPARE_KEYS = (
+    "manifest_version",
+    "wands_commit",
+    "raw_sha256",
+    "cleaning_rules_version",
+    "labels",
+    "seed",
+    "split_fractions",
+    "normalization",
+    "algorithm",
+)
+
+
+def build_wands_manifest(
+    dataset: RankingDataset,
+    splits: pl.DataFrame,
+    *,
+    cfg,
+    raw_hashes: dict[str, str],
+) -> dict:
+    manifest = _manifest_core(dataset, cfg, raw_hashes)
+    manifest["numpy_version"] = np.__version__
+    manifest["row_counts"] = {
+        "requests": dataset.requests.height,
+        "catalog": 0 if dataset.catalog is None else dataset.catalog.height,
+        "judgments": dataset.judgments.height,
+        "conflicts": 0 if dataset.conflicts is None else dataset.conflicts.height,
+    }
+    manifest["request_splits_rows"] = splits.height
+    manifest["request_splits_sha256"] = request_splits_checksum(splits)
+    counts = splits.group_by(SPLIT).len().sort(SPLIT)
+    manifest["split_counts"] = {
+        row[SPLIT]: int(row["len"]) for row in counts.to_dicts()
+    }
+    return manifest
+
+
+def _manifest_mismatches(stored: dict, current: dict) -> list[str]:
+    return [
+        key
+        for key in _MANIFEST_COMPARE_KEYS
+        if stored.get(key) != current.get(key)
+    ]
+
+
+def _validate_saved_splits(splits: pl.DataFrame, dataset: RankingDataset) -> None:
+    if not {REQUEST_ID, SPLIT}.issubset(splits.columns):
+        raise ValueError("request_splits.parquet: нужны колонки request_id и split")
+    if splits[REQUEST_ID].null_count() or splits[SPLIT].null_count():
+        raise ValueError("request_splits.parquet содержит null")
+    if splits[REQUEST_ID].n_unique() != splits.height:
+        raise ValueError("request_splits.parquet: request_id должны быть уникальны")
+    if set(splits[REQUEST_ID].to_list()) != set(dataset.requests[REQUEST_ID].to_list()):
+        raise ValueError("request_splits.parquet не соответствует набору запросов")
+    if not set(splits[SPLIT].unique().to_list()).issubset(set(SPLIT_NAMES)):
+        raise ValueError("request_splits.parquet содержит неизвестные split")
+    validate_split_groups(dataset.requests, splits, group_column="query_text")
+
+
+def load_or_create_wands_splits(
+    dataset: RankingDataset,
+    *,
+    cfg,
+    raw_dir: str | Path,
+    processed_dir: str | Path,
+) -> pl.DataFrame:
+    """Загрузить совместимое разбиение или создать и зафиксировать новое."""
+    processed_dir = Path(processed_dir)
+    manifest_path = processed_dir / "manifest.json"
+    splits_path = processed_dir / "request_splits.parquet"
+    raw_hashes = raw_file_sha256(raw_dir)
+    current = _manifest_core(dataset, cfg, raw_hashes)
+
+    if manifest_path.exists() or splits_path.exists():
+        if not (manifest_path.exists() and splits_path.exists()):
+            raise ValueError(
+                "Неполные артефакты processed_dir: нужны и manifest.json, "
+                "и request_splits.parquet"
+            )
+        stored = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mismatches = _manifest_mismatches(stored, current)
+        if mismatches:
+            raise ValueError(
+                "Сохранённый manifest несовместим с текущими данными или "
+                f"параметрами ({', '.join(mismatches)}). Укажите новый processed_dir "
+                "или удалите несовместимые артефакты явно."
+            )
+        splits = pl.read_parquet(splits_path)
+        if request_splits_checksum(splits) != stored.get("request_splits_sha256"):
+            raise ValueError(
+                "request_splits.parquet не совпадает с контрольной суммой manifest"
+            )
+        _validate_saved_splits(splits, dataset)
+        return splits
+
+    split_cfg = cfg.data.split
+    splits = assign_splits(
+        dataset.requests,
+        seed=cfg.general.seed,
+        train_fraction=split_cfg.train_fraction,
+        validation_fraction=split_cfg.validation_fraction,
+        test_fraction=split_cfg.test_fraction,
+        group_column="query_text",
+        debug=False,
+        debug_fraction=split_cfg.debug_fraction,
+    )
+    _validate_saved_splits(splits, dataset)
+    manifest = build_wands_manifest(
+        dataset, splits, cfg=cfg, raw_hashes=raw_hashes
+    )
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    save_wands_tables(dataset, processed_dir)
+    splits.write_parquet(splits_path)
+    manifest_path.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return splits
+
+
+def wands_eda_summary(dataset: RankingDataset) -> dict:
+    """Короткие статистики EDA по очищенным таблицам WANDS."""
+    sizes = dataset.judgments.group_by(REQUEST_ID).len()["len"]
+    grades = dataset.judgments.group_by(REQUEST_ID).agg(
+        pl.col(LABEL).n_unique().alias("n_grades"),
+        pl.col(LABEL).unique().alias("grades"),
+    )
+    label_counts = {
+        name: int(dataset.judgments.filter(pl.col(LABEL) == value).height)
+        for name, value in dataset.labels.items()
+    }
+    missing = {
+        "query_class": int(dataset.requests["query_class"].null_count()),
+        "product_description": int(dataset.catalog["product_description"].null_count()),
+    }
+    for col in NUMERIC_PRODUCT_COLUMNS:
+        missing[col] = int(dataset.catalog[col].null_count())
+    return {
+        "requests": dataset.requests.height,
+        "catalog": dataset.catalog.height,
+        "judgments": dataset.judgments.height,
+        "group_size_min": int(sizes.min()),
+        "group_size_max": int(sizes.max()),
+        "group_size_median": float(sizes.median()),
+        "labels": label_counts,
+        "missing": missing,
+        "queries_with_exact": int(
+            dataset.judgments.filter(pl.col(LABEL) == 2)[REQUEST_ID].n_unique()
+        ),
+        "queries_without_exact": int(
+            dataset.requests.height
+            - dataset.judgments.filter(pl.col(LABEL) == 2)[REQUEST_ID].n_unique()
+        ),
+        "queries_multiple_grades": int(grades.filter(pl.col("n_grades") > 1).height),
+        "queries_same_grade": int(grades.filter(pl.col("n_grades") == 1).height),
+        "queries_only_partial": int(
+            grades.filter(pl.col("grades").list.sort() == [1]).height
+        ),
+        "queries_only_irrelevant": int(
+            grades.filter(pl.col("grades").list.sort() == [0]).height
+        ),
+    }
 
 
 def _main(argv=None) -> None:

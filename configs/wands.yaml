@@ -1,0 +1,20 @@
+general:
+  seed: 42
+  debug: false
+data:
+  adapter: wands
+  task: search
+  raw_dir: data/wands/raw
+  processed_dir: data/wands/processed
+  labels: {Irrelevant: 0, Partial: 1, Exact: 2}
+  split:
+    train_fraction: 0.6
+    validation_fraction: 0.2
+    test_fraction: 0.2
+    debug_fraction: 0.1
+metrics:
+  ks: [10]
+  min_label: 1
+  names: [ndcg]
+  protocols:
+    judged_pool: [ndcg]
