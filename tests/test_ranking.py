@@ -1,6 +1,8 @@
 """Проверки обучения и предсказания CatBoostRanker."""
 
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,13 +12,19 @@ import polars as pl
 import pytest
 from omegaconf import OmegaConf
 
-from main import load_config, prepare_dataset, run_ranker_experiment
+from main import (
+    _build_comparison_table,
+    load_config,
+    prepare_dataset,
+    run_ranker_experiment,
+)
 from src.features import (
     FEATURE_COLUMNS,
     FEATURE_SCHEMA_VERSION,
     TOKENIZATION_SCHEME,
     build_features,
 )
+from src.metrics import evaluate_protocol
 from src.ranking import (
     attach_labels_exact,
     extract_feature_matrix,
@@ -27,6 +35,7 @@ from src.ranking import (
     prepare_training_set,
     save_ranker_run,
     validate_contiguous_groups,
+    validate_feature_names,
 )
 
 
@@ -128,6 +137,138 @@ def test_label_join_checks_one_to_one_and_row_counts():
     duplicate_judg = judgments.vstack(judgments.head(1))
     with pytest.raises(ValueError, match="unique"):
         attach_labels_exact(features, duplicate_judg)
+
+
+def test_feature_names_guard_and_feature_value_validation():
+    _, _, _, judgments, features = _tiny_data()
+
+    for bad_names, match in [
+        ([], "non-empty"),
+        (["overlap", "overlap"], "unique"),
+        (["overlap", "label"], "forbidden"),
+        (["request_id"], "forbidden"),
+        (["split"], "forbidden"),
+        (["overlap", "bm25_score"], "outside"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            validate_feature_names(bad_names)
+        with pytest.raises(ValueError, match=match):
+            prepare_training_set(
+                features,
+                judgments,
+                feature_names=bad_names,
+                drop_constant_groups=False,
+            )
+
+    with_label = features.with_columns(pl.lit(0).alias("label"))
+    with pytest.raises(ValueError, match="label"):
+        prepare_training_set(
+            with_label,
+            judgments,
+            feature_names=["overlap"],
+            drop_constant_groups=False,
+        )
+
+    null_feature = features.with_columns(
+        pl.when(pl.int_range(pl.len()) == 0)
+        .then(None)
+        .otherwise(pl.col("overlap"))
+        .alias("overlap")
+    )
+    with pytest.raises(ValueError, match="nulls"):
+        prepare_training_set(
+            null_feature,
+            judgments,
+            feature_names=FEATURE_COLUMNS,
+            drop_constant_groups=False,
+        )
+
+    for bad_value in (float("nan"), float("inf"), float("-inf")):
+        bad = features.with_columns(
+            pl.Series(
+                "overlap",
+                [bad_value, *features["overlap"].to_list()[1:]],
+                dtype=pl.Float32,
+            )
+        )
+        with pytest.raises(ValueError, match="NaN or infinite"):
+            extract_feature_matrix(bad, FEATURE_COLUMNS)
+        with pytest.raises(ValueError, match="NaN or infinite"):
+            predict_ranker(
+                fit_catboost_ranker(
+                    prepare_training_set(
+                        features,
+                        judgments,
+                        feature_names=FEATURE_COLUMNS,
+                        drop_constant_groups=False,
+                    ),
+                    _model_cfg(),
+                ),
+                bad,
+                FEATURE_COLUMNS,
+            )
+
+    string_feature = features.with_columns(pl.col("overlap").cast(pl.String))
+    with pytest.raises(TypeError, match="numeric"):
+        extract_feature_matrix(string_feature, FEATURE_COLUMNS)
+
+
+def test_training_set_rejects_empty_train_after_filter():
+    _, _, _, _, features = _tiny_data()
+    constant_judgments = pl.DataFrame(
+        {
+            "request_id": ["q1", "q2", "q3"],
+            "item_id": ["i1", "i2", "i3"],
+            "label": [1, 1, 1],
+        }
+    )
+    keys = constant_judgments.select(["request_id", "item_id"])
+    single_features = features.join(keys, on=["request_id", "item_id"], how="semi")
+    with pytest.raises(ValueError, match="empty"):
+        prepare_training_set(
+            single_features,
+            constant_judgments,
+            feature_names=FEATURE_COLUMNS,
+            drop_constant_groups=True,
+        )
+
+
+def test_comparison_marks_excluded_zero_idcg_group():
+    judgments = pl.DataFrame(
+        {"request_id": ["z", "z"], "item_id": ["a", "b"], "label": [0, 0]}
+    )
+    predictions = pl.DataFrame(
+        {"request_id": ["z", "z"], "item_id": ["a", "b"], "score": [2.0, 1.0]}
+    )
+    result = evaluate_protocol(
+        "judged_pool",
+        ["z"],
+        predictions,
+        judgments,
+        k=2,
+        min_label=1,
+        metrics=["ndcg"],
+    )
+    full_results = {
+        method: evaluate_protocol(
+            "judged_pool",
+            ["z"],
+            predictions,
+            judgments,
+            k=2,
+            min_label=1,
+            metrics=["ndcg"],
+        )
+        for method in ("constant", "random", "coverage", "catboost")
+    }
+    assert result["ndcg"].exclusions == {"zero_idcg": 1}
+    requests = pl.DataFrame({"request_id": ["z"], "query_text": ["q"]})
+    table = _build_comparison_table(full_results, requests, 2)
+    row = table.to_dicts()[0]
+    assert row["direction"] == "excluded"
+    assert row["excluded_reason"] == "zero_idcg"
+    assert row["status"] == "zero_idcg"
+    assert row["delta_vs_coverage"] is None
 
 
 def test_training_set_sorted_and_groups_contiguous():
@@ -292,6 +433,87 @@ def test_save_and_reload_ranker_artifacts_in_new_process(tmp_path):
 
     with pytest.raises(ValueError, match="missing required feature columns"):
         predict_loaded_ranker(loaded, experiment["val_features"].drop("query_coverage"))
+
+
+def _tiny_artifact(tmp_path: Path):
+    _write_tiny_wands(tmp_path)
+    cfg = _tiny_ranker_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    experiment = run_ranker_experiment(cfg, prepared)
+    artifact_dir = tmp_path / "artifacts"
+    save_ranker_run(experiment, cfg, artifact_dir)
+    return artifact_dir, experiment
+
+
+def test_artifact_consistency_checks_and_legacy_warning(tmp_path):
+    artifact_dir, experiment = _tiny_artifact(tmp_path)
+    metadata = json.loads((artifact_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert set(metadata["artifact_sha256"]) == {
+        "model.cbm",
+        "feature_schema.json",
+        "config.yaml",
+    }
+    features = experiment["val_features"]
+    expected = predict_loaded_ranker(load_ranker_run(artifact_dir), features)
+
+    legacy = tmp_path / "legacy"
+    shutil.copytree(artifact_dir, legacy)
+    meta_path = legacy / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta.pop("artifact_sha256")
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.warns(RuntimeWarning, match="artifact_sha256"):
+        loaded = load_ranker_run(legacy)
+    assert predict_loaded_ranker(loaded, features).equals(expected)
+
+    tampered = tmp_path / "tampered"
+    shutil.copytree(artifact_dir, tampered)
+    model_path = tampered / "model.cbm"
+    model_path.write_bytes(model_path.read_bytes() + b"X")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        load_ranker_run(tampered)
+
+    swapped = tmp_path / "swapped"
+    shutil.copytree(artifact_dir, swapped)
+    schema_path = swapped / "feature_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    reversed_names = list(reversed(schema["feature_names"]))
+    schema["feature_names"] = reversed_names
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    meta_path = swapped / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["artifact_sha256"]["feature_schema.json"] = hashlib.sha256(
+        schema_path.read_bytes()
+    ).hexdigest()
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="feature names mismatch"):
+        load_ranker_run(swapped)
+
+    swapped2 = tmp_path / "swapped2"
+    shutil.copytree(artifact_dir, swapped2)
+    schema_path = swapped2 / "feature_schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    reversed_names = list(reversed(schema["feature_names"]))
+    schema["feature_names"] = reversed_names
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+    meta_path = swapped2 / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["feature_names"] = reversed_names
+    meta["artifact_sha256"]["feature_schema.json"] = hashlib.sha256(
+        schema_path.read_bytes()
+    ).hexdigest()
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="feature names mismatch"):
+        load_ranker_run(swapped2)
+
+    meta_only = tmp_path / "meta_only"
+    shutil.copytree(artifact_dir, meta_only)
+    meta_path = meta_only / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["feature_names"] = list(reversed(meta["feature_names"]))
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="feature names mismatch"):
+        load_ranker_run(meta_only)
 
 
 @pytest.mark.skipif(

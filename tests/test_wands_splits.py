@@ -165,6 +165,31 @@ def test_mixing_prepared_full_and_debug_cfg_rejected(tmp_path):
     with pytest.raises(ValueError, match="split_seed"):
         run_baselines(cfg, prepared, output_dir=out)
 
+    cfg.general.seed = 42
+    cfg.data.source_mode = "pinned"
+    with pytest.raises(ValueError, match="source_mode"):
+        run_baselines(cfg, prepared, output_dir=out)
+    cfg.data.source_mode = "local"
+
+    cfg.data.split.debug_fraction = 0.2
+    with pytest.raises(ValueError, match="debug_fraction"):
+        run_baselines(cfg, prepared, output_dir=out)
+    cfg.data.split.debug_fraction = 0.1
+
+    cfg.data.split.validation_fraction = 0.1
+    cfg.data.split.test_fraction = 0.3
+    with pytest.raises(ValueError, match="split_fractions"):
+        run_baselines(cfg, prepared, output_dir=out)
+    cfg.data.split.validation_fraction = 0.2
+    cfg.data.split.test_fraction = 0.2
+
+    (raw / "query.csv").write_text(
+        (raw / "query.csv").read_text(encoding="utf-8") + "\nq99\tchanged\tClass",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="raw_fingerprint"):
+        run_baselines(cfg, prepared, output_dir=out)
+
 
 def test_incompatible_manifest_rejected_without_overwrite(tmp_path):
     raw = _write_split_fixture(tmp_path)

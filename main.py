@@ -1,6 +1,7 @@
 """Точка входа: загрузка и валидация конфига, подготовка данных, сводки."""
 
 import argparse
+import hashlib
 import json
 import sys
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from src.data import (
     build_wands_dataset,
     load_or_create_wands_splits,
     make_synthetic_dataset,
+    raw_file_sha256,
     select_debug_groups,
     splits_checksum,
     validate_dataset,
@@ -51,6 +53,25 @@ class PreparedDataset:
     debug: bool
     split_seed: int
     split_id: str
+    source_mode: str
+    raw_fingerprint: str
+    split_fractions: tuple[float, float, float]
+    debug_fraction: float
+
+
+def _raw_fingerprint(raw_dir: str | Path) -> str:
+    hashes = raw_file_sha256(raw_dir)
+    payload = json.dumps(hashes, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _split_fractions(cfg: DictConfig) -> tuple[float, float, float]:
+    split = cfg.data.split
+    return (
+        float(split.train_fraction),
+        float(split.validation_fraction),
+        float(split.test_fraction),
+    )
 
 
 def _section(root: DictConfig, name: str) -> DictConfig:
@@ -323,6 +344,10 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
             debug=bool(debug),
             split_seed=int(seed),
             split_id=splits_checksum(splits),
+            source_mode=str(source_mode),
+            raw_fingerprint=_raw_fingerprint(raw_dir),
+            split_fractions=_split_fractions(cfg),
+            debug_fraction=float(data_cfg.split.debug_fraction),
         )
 
     if adapter != "synthetic" or task != "search":
@@ -368,6 +393,10 @@ def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
         debug=bool(debug),
         split_seed=int(seed),
         split_id=splits_checksum(request_splits),
+        source_mode="synthetic",
+        raw_fingerprint="synthetic",
+        split_fractions=_split_fractions(cfg),
+        debug_fraction=float(data_cfg.split.debug_fraction),
     )
 
 
@@ -475,6 +504,26 @@ def _check_prepared_consistency(cfg: DictConfig, prepared: PreparedDataset) -> N
         mismatches.append("split_seed")
     if prepared.split_id != splits_checksum(prepared.request_splits):
         mismatches.append("split_id")
+
+    current_mode = (
+        cfg.data.get("source_mode", "pinned")
+        if cfg.data.adapter == "wands"
+        else "synthetic"
+    )
+    if prepared.source_mode != current_mode:
+        mismatches.append("source_mode")
+    current_fingerprint = (
+        _raw_fingerprint(Path(cfg.data.raw_dir))
+        if cfg.data.adapter == "wands"
+        else "synthetic"
+    )
+    if prepared.raw_fingerprint != current_fingerprint:
+        mismatches.append("raw_fingerprint")
+    if prepared.split_fractions != _split_fractions(cfg):
+        mismatches.append("split_fractions")
+    if float(prepared.debug_fraction) != float(cfg.data.split.debug_fraction):
+        mismatches.append("debug_fraction")
+
     if mismatches:
         raise ValueError(
             "PreparedDataset не соответствует конфигу запуска: "
@@ -639,6 +688,59 @@ def run_baselines(
     return rows
 
 
+def _build_comparison_table(full_results: dict, requests: pl.DataFrame, k: int) -> pl.DataFrame:
+    methods = ("constant", "random", "coverage", "catboost")
+    frames = []
+    for method in methods:
+        per_req = full_results[method]["ndcg"].per_request.select(
+            ["request_id", "value", "status"]
+        ).rename({"value": method, "status": f"status_{method}"})
+        frames.append(per_req)
+    wide = frames[0]
+    for frame in frames[1:]:
+        wide = wide.join(frame, on="request_id", how="inner")
+    wide = wide.with_columns(
+        pl.lit(k).cast(pl.Int64).alias("k"),
+        (pl.col("catboost") - pl.col("coverage")).alias("delta_vs_coverage"),
+    ).with_columns(
+        pl.col("status_coverage").alias("status"),
+        pl.when(pl.col("status_coverage") != "scored")
+        .then(pl.col("status_coverage"))
+        .otherwise(None)
+        .alias("excluded_reason"),
+        pl.when(pl.col("status_coverage") != "scored")
+        .then(pl.lit("excluded"))
+        .when(pl.col("delta_vs_coverage") > 1e-10)
+        .then(pl.lit("improved"))
+        .when(pl.col("delta_vs_coverage") < -1e-10)
+        .then(pl.lit("degraded"))
+        .when(pl.col("delta_vs_coverage").is_null())
+        .then(pl.lit("excluded"))
+        .otherwise(pl.lit("unchanged"))
+        .alias("direction"),
+    )
+    wide = wide.join(
+        requests.select(["request_id", "query_text"]),
+        on="request_id",
+        how="left",
+    )
+    return wide.select(
+        [
+            "k",
+            "request_id",
+            "query_text",
+            "constant",
+            "random",
+            "coverage",
+            "catboost",
+            "delta_vs_coverage",
+            "status",
+            "excluded_reason",
+            "direction",
+        ]
+    )
+
+
 def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
     """Обучить CatBoostRanker на train и сравнить методы на validation."""
     _check_prepared_consistency(cfg, prepared)
@@ -756,46 +858,9 @@ def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
                 )
 
         if "ndcg" in judged_metrics:
-            frames = []
-            for method in ("constant", "random", "coverage", "catboost"):
-                per_req = full_results[method]["ndcg"].per_request.select(
-                    ["request_id", "value"]
-                ).rename({"value": method})
-                frames.append(per_req)
-            wide = frames[0]
-            for frame in frames[1:]:
-                wide = wide.join(frame, on="request_id", how="inner")
-            wide = wide.with_columns(
-                pl.lit(k).cast(pl.Int64).alias("k"),
-                (pl.col("catboost") - pl.col("coverage")).alias(
-                    "delta_vs_coverage"
-                ),
-            ).with_columns(
-                pl.when(pl.col("delta_vs_coverage") > 1e-10)
-                .then(pl.lit("improved"))
-                .when(pl.col("delta_vs_coverage") < -1e-10)
-                .then(pl.lit("degraded"))
-                .otherwise(pl.lit("unchanged"))
-                .alias("direction")
+            per_request_frames.append(
+                _build_comparison_table(full_results, requests, k)
             )
-            wide = wide.join(
-                requests.select(["request_id", "query_text"]),
-                on="request_id",
-                how="left",
-            ).select(
-                [
-                    "k",
-                    "request_id",
-                    "query_text",
-                    "constant",
-                    "random",
-                    "coverage",
-                    "catboost",
-                    "delta_vs_coverage",
-                    "direction",
-                ]
-            )
-            per_request_frames.append(wide)
 
     if per_request_frames:
         per_request = pl.concat(per_request_frames, how="vertical")
@@ -810,6 +875,8 @@ def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
                 "coverage": pl.Float64,
                 "catboost": pl.Float64,
                 "delta_vs_coverage": pl.Float64,
+                "status": pl.String,
+                "excluded_reason": pl.String,
                 "direction": pl.String,
             }
         )
@@ -825,6 +892,7 @@ def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
             "improved": counts.get("improved", 0),
             "unchanged": counts.get("unchanged", 0),
             "degraded": counts.get("degraded", 0),
+            "excluded": counts.get("excluded", 0),
             "threshold": 1e-10,
         }
 

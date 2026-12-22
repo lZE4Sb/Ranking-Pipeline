@@ -20,9 +20,14 @@ FEATURE_COLUMNS = [
 KEYS = ["request_id", "item_id"]
 
 
+def tokenize_sequence(text: str) -> list[str]:
+    """Последовательность токенов (с повторами) для TF и длины документа."""
+    return _TOKEN_RE.findall(text.lower())
+
+
 def tokenize(text: str) -> frozenset[str]:
     """Множество уникальных токенов: lower + регулярное выражение [a-z0-9]+."""
-    return frozenset(_TOKEN_RE.findall(text.lower()))
+    return frozenset(tokenize_sequence(text))
 
 
 def _example(df: pl.DataFrame, columns: list[str], limit: int = 3) -> list[dict]:

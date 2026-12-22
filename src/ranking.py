@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,12 +18,21 @@ from omegaconf import OmegaConf
 
 from src.data.contracts import ITEM_ID, LABEL, REQUEST_ID
 from src.features import (
+    FEATURE_COLUMNS,
     FEATURE_SCHEMA_VERSION,
     TOKENIZATION_SCHEME,
     build_features,
 )
 
 KEYS = [REQUEST_ID, ITEM_ID]
+FORBIDDEN_FEATURE_NAMES = {
+    REQUEST_ID,
+    ITEM_ID,
+    "split",
+    LABEL,
+    "relevance",
+    "annotation_id",
+}
 
 
 @dataclass(frozen=True)
@@ -59,18 +70,43 @@ def _validate_key_frame(frame: pl.DataFrame, name: str) -> None:
         raise ValueError(f"{name} must have unique (request_id, item_id) pairs")
 
 
+def validate_feature_names(
+    feature_names: list[str] | tuple[str, ...],
+) -> tuple[str, ...]:
+    if not isinstance(feature_names, (list, tuple)) or len(feature_names) == 0:
+        raise ValueError("feature_names must be a non-empty list")
+    names = list(feature_names)
+    if any(not isinstance(name, str) or not name.strip() for name in names):
+        raise ValueError("feature_names must contain non-empty strings")
+    if len(set(names)) != len(names):
+        raise ValueError("feature_names must be unique")
+    forbidden = [name for name in names if name in FORBIDDEN_FEATURE_NAMES]
+    if forbidden:
+        raise ValueError(f"feature_names contain forbidden columns: {forbidden}")
+    unknown = [name for name in names if name not in FEATURE_COLUMNS]
+    if unknown:
+        raise ValueError(f"feature_names contain columns outside v1 schema: {unknown}")
+    return tuple(names)
+
+
 def extract_feature_matrix(
     features: pl.DataFrame, feature_names: list[str] | tuple[str, ...]
 ) -> np.ndarray:
-    names = list(feature_names)
-    if not names:
-        raise ValueError("feature_names must be a non-empty list")
+    names = list(validate_feature_names(feature_names))
     missing = [name for name in names if name not in features.columns]
     if missing:
         raise ValueError(f"features: missing required feature columns {missing}")
+    for name in names:
+        dtype = features.schema[name]
+        if not dtype.is_numeric() or dtype == pl.Boolean:
+            raise TypeError(f"features.{name} must be numeric, got {dtype}")
+        if features[name].null_count() > 0:
+            raise ValueError(f"features.{name} contains nulls")
     matrix = features.select(names).to_numpy().astype(np.float64, copy=False)
     if matrix.ndim != 2 or matrix.shape[1] != len(names):
         raise ValueError("features: unexpected matrix shape")
+    if not np.isfinite(matrix).all():
+        raise ValueError("features contain NaN or infinite values")
     return matrix
 
 
@@ -140,7 +176,9 @@ def prepare_training_set(
     drop_constant_groups: bool,
 ) -> TrainingSet:
     """Собрать X, y и группы для обучения; фильтр только по train-настройке."""
-    names = tuple(feature_names)
+    names = validate_feature_names(feature_names)
+    # Проверить признаки до присоединения y: null/NaN/Inf и тип колонок.
+    extract_feature_matrix(features, names)
     joined = attach_labels_exact(features, judgments)
     rows_before = joined.height
     groups_before = joined[REQUEST_ID].n_unique()
@@ -155,6 +193,9 @@ def prepare_training_set(
         if constant_ids:
             joined = joined.filter(~pl.col(REQUEST_ID).is_in(constant_ids))
         joined = joined.sort(KEYS)
+
+    if joined.height == 0:
+        raise ValueError("train is empty after filtering constant groups")
 
     missing_features = [name for name in names if name not in joined.columns]
     if missing_features:
@@ -243,6 +284,10 @@ def predict_ranker(
     return output
 
 
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, Path]:
     """Сохранить модель, схему признаков, конфиг, метаданные и отчёты запуска."""
     output_dir = Path(output_dir)
@@ -280,6 +325,11 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
         "polars": pl.__version__,
         "catboost": cb.__version__,
         "omegaconf": omegaconf.__version__,
+    }
+    metadata["artifact_sha256"] = {
+        "model.cbm": _sha256_file(model_path),
+        "feature_schema.json": _sha256_file(feature_schema_path),
+        "config.yaml": _sha256_file(config_path),
     }
     metadata_path = output_dir / "metadata.json"
     metadata_path.write_text(
@@ -321,24 +371,84 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
     schema = json.loads(
         (artifact_dir / "feature_schema.json").read_text(encoding="utf-8")
     )
+    metadata = json.loads(
+        (artifact_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+
+    checksums = metadata.get("artifact_sha256")
+    checked_files = ("model.cbm", "feature_schema.json", "config.yaml")
+    if checksums is None:
+        warnings.warn(
+            "artifact metadata has no artifact_sha256; model content checksum "
+            "is not verified (legacy artifact)",
+            RuntimeWarning,
+        )
+    else:
+        if not isinstance(checksums, dict) or any(
+            name not in checksums for name in checked_files
+        ):
+            raise ValueError(
+                "artifact_sha256 must contain checksums for "
+                "model.cbm, feature_schema.json, config.yaml"
+            )
+        for name in checked_files:
+            actual = _sha256_file(artifact_dir / name)
+            if actual != checksums[name]:
+                raise ValueError(
+                    f"artifact checksum mismatch for {name}: "
+                    f"expected {checksums[name]}, actual {actual}"
+                )
+
     feature_names = tuple(schema.get("feature_names", []))
     if not feature_names or any(
         not isinstance(name, str) or not name for name in feature_names
     ):
         raise ValueError("feature_schema.json: некорректный список признаков")
-    metadata = json.loads(
-        (artifact_dir / "metadata.json").read_text(encoding="utf-8")
+
+    model = CatBoostRanker()
+    model.load_model(str(artifact_dir / "model.cbm"))
+    model_names = tuple(getattr(model, "feature_names_", ()) or ())
+    metadata_names_raw = metadata.get("feature_names")
+    metadata_names = (
+        tuple(metadata_names_raw) if isinstance(metadata_names_raw, list) else ()
     )
+    if metadata_names != feature_names or model_names != feature_names:
+        raise ValueError(
+            "ranker feature names mismatch: "
+            f"schema={feature_names}, metadata={metadata_names}, model={model_names}"
+        )
+
+    schema_token = schema.get("tokenization_scheme")
+    metadata_token = metadata.get("tokenization_scheme")
+    if (
+        schema_token != metadata_token
+        or schema_token != TOKENIZATION_SCHEME
+    ):
+        raise ValueError(
+            "tokenization scheme mismatch: "
+            f"schema={schema_token!r}, metadata={metadata_token!r}, "
+            f"current={TOKENIZATION_SCHEME!r}"
+        )
+    schema_version = schema.get("feature_schema_version")
+    metadata_version = metadata.get("feature_schema_version")
+    if (
+        schema_version != metadata_version
+        or schema_version != FEATURE_SCHEMA_VERSION
+    ):
+        raise ValueError(
+            "feature schema version mismatch: "
+            f"schema={schema_version!r}, metadata={metadata_version!r}, "
+            f"current={FEATURE_SCHEMA_VERSION!r}"
+        )
+
     config = OmegaConf.to_container(
         OmegaConf.load(artifact_dir / "config.yaml"), resolve=True
     )
-    model = CatBoostRanker()
-    model.load_model(str(artifact_dir / "model.cbm"))
     return LoadedRanker(
         model=model,
         feature_names=feature_names,
-        tokenization_scheme=str(schema.get("tokenization_scheme", "")),
-        feature_schema_version=str(schema.get("feature_schema_version", "")),
+        tokenization_scheme=str(schema_token),
+        feature_schema_version=str(schema_version),
         metadata=metadata,
         config=config,
     )

@@ -3,7 +3,7 @@
 import polars as pl
 import pytest
 
-from main import load_config, run_baselines
+from main import load_config, prepare_dataset, run_baselines
 from src.baselines import (
     constant_scores,
     existing_scores,
@@ -87,6 +87,14 @@ def test_make_baseline_dispatch_and_duplicates():
     dup = candidates.vstack(candidates.head(1))
     with pytest.raises(ValueError, match="unique"):
         constant_scores(dup)
+
+
+def test_run_baselines_rejects_changed_split_params():
+    cfg = load_config()
+    prepared = prepare_dataset(cfg)
+    cfg.data.split.debug_fraction = 0.2
+    with pytest.raises(ValueError, match="debug_fraction"):
+        run_baselines(cfg, prepared)
 
 
 def test_main_baseline_summary_reproducible_and_r3():

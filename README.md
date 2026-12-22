@@ -107,8 +107,10 @@ python -m main --config configs/wands.yaml --debug
 оставляет полный каталог и не перезаписывает полные артефакты. Профиль WANDS
 запускает только `judged_pool` на validation (без Recall/MRR/Judged и без оценки
 test); сводка и результаты по запросам сохраняются в `outputs/wands/`
-(для debug — `outputs/wands/debug/`). EDA: `reports/wands_eda.md`,
-эталонные числа: `reports/wands_reference.json`.
+(для debug — `outputs/wands/debug/`). Формат `validation_baselines_summary.json`
+изменён на объект `{"metadata": ..., "records": [...]}`; `records` — прежний
+список результатов (для загрузчиков это изменение формата).
+EDA: `reports/wands_eda.md`, эталонные числа: `reports/wands_reference.json`.
 
 Обучение первого ранжировщика (CatBoostRanker, QuerySoftMax) на WANDS:
 
@@ -123,6 +125,9 @@ validation; test не оценивается и не перезаписывае�
 сохраняются в `outputs/wands/ranker/full/` (debug — `outputs/wands/ranker/debug/`):
 `model.cbm`, `feature_schema.json`, `config.yaml`, `metadata.json`,
 `predictions.parquet`, `summary.json`, `per_request.parquet`.
+В `metadata.json` записываются SHA256 файлов `model.cbm`, `feature_schema.json`
+и `config.yaml`; при загрузке они проверяются, а упорядоченные имена признаков
+сверяются между схемой, metadata и моделью.
 
 ## Конфиг (`config.yaml`)
 
