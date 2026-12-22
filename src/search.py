@@ -16,7 +16,13 @@ import numpy as np
 import polars as pl
 from omegaconf import OmegaConf
 
-from src.data import WANDS_LABELS, build_wands_dataset, raw_file_sha256
+from src.data import (
+    WANDS_LABELS,
+    build_wands_dataset,
+    load_wands_catalog,
+    load_wands_requests,
+    raw_file_sha256,
+)
 from src.data.contracts import ITEM_ID, REQUEST_ID
 from src.features import (
     FEATURE_SCHEMA_VERSION,
@@ -476,9 +482,16 @@ def _rank_frames(
     )
     rank_sec = time.perf_counter() - t0
 
+    top_bm25_name = f"top{top_k}_bm25.parquet"
+    top_ranked_name = f"top{top_k}_ranked.parquet"
     scores.write_parquet(output_dir / "scores.parquet")
-    top_bm25.write_parquet(output_dir / "top10_bm25.parquet")
-    top_ranked.write_parquet(output_dir / "top10_ranked.parquet")
+    top_bm25.write_parquet(output_dir / top_bm25_name)
+    top_ranked.write_parquet(output_dir / top_ranked_name)
+    metadata_top_files = {
+        "bm25": top_bm25_name,
+        "ranked": top_ranked_name,
+        "final_k": top_k,
+    }
 
     metadata = dict(metadata)
     stages = list(metadata.get("stages", []))
@@ -497,6 +510,7 @@ def _rank_frames(
         "artifact_sha256": artifact_metadata.get("artifact_sha256"),
     }
     metadata["predictions_rows"] = scores.height
+    metadata["top_files"] = metadata_top_files
     metadata["scores_sha256"] = _frame_checksum(scores, SCORE_COLUMNS)
     timings = dict(metadata.get("timings", {}))
     timings["rank_sec"] = rank_sec
@@ -638,6 +652,8 @@ def rank_custom_candidates(
     if top_k is not None:
         if type(top_k) is not int or top_k <= 0:
             raise ValueError("top_k must be a positive int")
+        if top_k > int(cfg.retrieval.k):
+            raise ValueError("top_k must be <= retrieval.k")
         cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
         cfg.search.top_k = top_k
     debug = bool(cfg.general.debug)
@@ -981,59 +997,107 @@ def run_evaluate(
 
     recall_analysis = None
     cmp10 = None
-    if "recall" in full_metrics and "100" in full_results and "10" in full_results:
-        rec100_bm25 = full_results["100"]["bm25"]["recall"].per_request
-        rec100_ranked = full_results["100"]["bm25_catboost"]["recall"].per_request
-        rec10_bm25 = full_results["10"]["bm25"]["recall"].per_request
-        rec10_ranked = full_results["10"]["bm25_catboost"]["recall"].per_request
+    if "recall" in full_metrics:
+        budget_k = int(cfg.retrieval.k)
+        final_k = int(cfg.search.top_k)
 
-        cmp100 = rec100_bm25.rename({"value": "bm25", "status": "status_bm25"}).join(
-            rec100_ranked.rename({"value": "ranked", "status": "status_ranked"}),
+        def _recall_results(k: int) -> dict:
+            key = str(k)
+            existing = full_results.get(key)
+            if (
+                existing
+                and "bm25" in existing
+                and "bm25_catboost" in existing
+                and "recall" in existing["bm25"]
+                and "recall" in existing["bm25_catboost"]
+            ):
+                return existing
+            results = {}
+            for method, preds in full_predictions.items():
+                results[method] = evaluate_protocol(
+                    "full_catalog",
+                    val_ids,
+                    preds,
+                    val_judgments,
+                    k=k,
+                    min_label=min_label,
+                    metrics=["recall"],
+                )
+            return results
+
+        budget_results = _recall_results(budget_k)
+        rec_budget_bm25 = budget_results["bm25"]["recall"].per_request
+        rec_budget_ranked = budget_results["bm25_catboost"]["recall"].per_request
+        cmp_budget = rec_budget_bm25.rename(
+            {"value": "bm25", "status": "status_bm25"}
+        ).join(
+            rec_budget_ranked.rename({"value": "ranked", "status": "status_ranked"}),
             on=REQUEST_ID,
             how="inner",
         )
-        for row in cmp100.to_dicts():
+        for row in cmp_budget.to_dicts():
             same_status = row["status_bm25"] == row["status_ranked"]
-            same_value = (
-                row["bm25"] is None and row["ranked"] is None
-            ) or (
+            same_value = (row["bm25"] is None and row["ranked"] is None) or (
                 row["bm25"] is not None
                 and row["ranked"] is not None
                 and abs(float(row["bm25"]) - float(row["ranked"])) <= 1e-12
             )
             if not (same_status and same_value):
                 raise ValueError(
-                    f"Recall@100 changed after ranking for request {row['request_id']}"
+                    f"Recall@{budget_k} changed after ranking for request "
+                    f"{row['request_id']}"
                 )
 
-        cmp10 = rec10_bm25.rename({"value": "bm25", "status": "status_bm25"}).join(
-            rec10_ranked.rename({"value": "ranked", "status": "status_ranked"}),
+        final_results = _recall_results(final_k)
+        rec_final_bm25 = final_results["bm25"]["recall"].per_request
+        rec_final_ranked = final_results["bm25_catboost"]["recall"].per_request
+        cmp_final = rec_final_bm25.rename(
+            {"value": "bm25", "status": "status_bm25"}
+        ).join(
+            rec_final_ranked.rename({"value": "ranked", "status": "status_ranked"}),
             on=REQUEST_ID,
             how="inner",
         )
-        scored10 = cmp10.filter(
+        scored_final = cmp_final.filter(
             (pl.col("status_bm25") == "scored")
             & (pl.col("status_ranked") == "scored")
         ).with_columns((pl.col("ranked") - pl.col("bm25")).alias("delta"))
-        improved = int((scored10["delta"] > 1e-12).sum())
-        degraded = int((scored10["delta"] < -1e-12).sum())
-        unchanged = int(scored10.height - improved - degraded)
-        zero_recall100 = sorted(
-            rec100_bm25.filter(
+        improved = int((scored_final["delta"] > 1e-12).sum())
+        degraded = int((scored_final["delta"] < -1e-12).sum())
+        unchanged = int(scored_final.height - improved - degraded)
+        zero_budget = sorted(
+            rec_budget_bm25.filter(
                 (pl.col("status") == "scored") & (pl.col("value") == 0.0)
             )[REQUEST_ID].to_list()
         )
         recall_analysis = {
-            "recall100_equal_before_after": True,
-            "recall100_scored_requests": int(
-                rec100_bm25.filter(pl.col("status") == "scored").height
+            "candidate_budget": budget_k,
+            "final_k": final_k,
+            "recall_at_budget_equal_before_after": True,
+            "recall_at_budget_scored_requests": int(
+                rec_budget_bm25.filter(pl.col("status") == "scored").height
             ),
-            "zero_recall100_among_with_exact": len(zero_recall100),
-            "zero_recall100_requests": zero_recall100,
-            "recall10_improved": improved,
-            "recall10_unchanged": unchanged,
-            "recall10_degraded": degraded,
+            "zero_recall_at_budget_among_with_exact": len(zero_budget),
+            "zero_recall_at_budget_requests": zero_budget,
+            "recall_at_final_k_improved": improved,
+            "recall_at_final_k_unchanged": unchanged,
+            "recall_at_final_k_degraded": degraded,
         }
+        if budget_k == 100 and final_k == 10:
+            recall_analysis.update(
+                {
+                    "recall100_equal_before_after": True,
+                    "recall100_scored_requests": recall_analysis[
+                        "recall_at_budget_scored_requests"
+                    ],
+                    "zero_recall100_among_with_exact": len(zero_budget),
+                    "zero_recall100_requests": zero_budget,
+                    "recall10_improved": improved,
+                    "recall10_unchanged": unchanged,
+                    "recall10_degraded": degraded,
+                }
+            )
+        cmp10 = cmp_final
 
     metrics_payload, metrics_sha = _metrics_config_fingerprint(cfg)
     evaluation_descriptor = {
@@ -1165,20 +1229,29 @@ def run_search(
     return result
 
 
-def _load_texts_from_cfg(cfg) -> tuple[pl.DataFrame, pl.DataFrame]:
-    processed = Path(cfg.data.processed_dir)
-    if (processed / "requests.parquet").exists() and (
-        processed / "catalog.parquet"
-    ).exists():
-        return pl.read_parquet(processed / "requests.parquet"), pl.read_parquet(
-            processed / "catalog.parquet"
-        )
-    source_mode = cfg.data.get("source_mode", "pinned")
-    labels = {str(name): cfg.data.labels[name] for name in cfg.data.labels}
-    ds = build_wands_dataset(
-        Path(cfg.data.raw_dir), labels=labels, source_mode=source_mode
+def _search_text_loaders(cfg):
+    processed = (
+        Path(cfg.data.processed_dir) if cfg.data.get("processed_dir") else None
     )
-    return ds.requests, ds.catalog
+    raw = Path(cfg.data.raw_dir) if cfg.data.get("raw_dir") else None
+    mode = str(cfg.data.get("source_mode", "pinned"))
+    return processed, raw, mode
+
+
+def _load_catalog_from_cfg(cfg) -> pl.DataFrame:
+    processed, raw, mode = _search_text_loaders(cfg)
+    return load_wands_catalog(processed_dir=processed, raw_dir=raw, source_mode=mode)
+
+
+def _load_texts_from_cfg(cfg) -> tuple[pl.DataFrame, pl.DataFrame]:
+    processed, raw, mode = _search_text_loaders(cfg)
+    requests = load_wands_requests(
+        processed_dir=processed, raw_dir=raw, source_mode=mode
+    )
+    catalog = load_wands_catalog(
+        processed_dir=processed, raw_dir=raw, source_mode=mode
+    )
+    return requests, catalog
 
 
 def search_query(
@@ -1193,16 +1266,16 @@ def search_query(
     """Независимый вызов поиска для произвольной фразы (без judgments)."""
     if not isinstance(query_text, str):
         raise TypeError("query_text must be a string")
-    if catalog is None:
-        _requests_all, catalog = _load_texts_from_cfg(cfg)
+    limit = cfg.search.top_k if top_k is None else top_k
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("top_k must be a positive int")
     if not isinstance(request_id, str) or not request_id.strip():
         raise ValueError("request_id must be a non-empty string")
+    if catalog is None:
+        catalog = _load_catalog_from_cfg(cfg)
     request = pl.DataFrame({REQUEST_ID: [request_id], "query_text": [query_text]})
     index = build_index(catalog, cfg.retrieval)
     candidates = retrieve(index, request, k=int(cfg.retrieval.k))
-    limit = int(cfg.search.top_k if top_k is None else top_k)
-    if type(limit) is not int or limit <= 0:
-        raise ValueError("top_k must be a positive int")
     if candidates.height == 0:
         return pl.DataFrame(
             schema={
@@ -1245,6 +1318,13 @@ def rank_new_pairs(
     ranker_dir: str | Path | None = None,
 ) -> pl.DataFrame:
     """Независимый вызов ранжирования внешней таблицы пар без разметки."""
+    missing = [col for col in (REQUEST_ID, ITEM_ID) if col not in keys.columns]
+    if missing:
+        raise ValueError(f"keys: missing required columns {missing}")
+    if keys.height == 0:
+        return pl.DataFrame(
+            schema={REQUEST_ID: pl.String, ITEM_ID: pl.String, "score": pl.Float64}
+        )
     if requests is None or catalog is None:
         loaded_requests, loaded_catalog = _load_texts_from_cfg(cfg)
         requests = loaded_requests if requests is None else requests

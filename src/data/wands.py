@@ -138,6 +138,116 @@ def _numeric_series(products: pl.DataFrame, col: str) -> pl.Series:
     return parsed
 
 
+def _build_requests(queries: pl.DataFrame) -> pl.DataFrame:
+    _require_columns(queries, RAW_COLUMNS["queries"], "queries")
+    _check_key(queries, "query_id", "queries", unique=True)
+    _require_non_empty_text(queries, "query", "queries")
+    requests = queries.select(
+        [
+            pl.col("query_id").alias(REQUEST_ID),
+            pl.col("query").alias("query_text"),
+            pl.col("query_class"),
+        ]
+    ).sort(REQUEST_ID)
+    validate_requests(requests, require_query_text=True)
+    return requests
+
+
+def _build_catalog(products: pl.DataFrame) -> pl.DataFrame:
+    _require_columns(products, RAW_COLUMNS["products"], "products")
+    _check_key(products, "product_id", "products", unique=True)
+    _require_non_empty_text(products, "product_name", "products")
+    catalog = products
+    for col in NUMERIC_PRODUCT_COLUMNS:
+        catalog = catalog.with_columns(_numeric_series(products, col))
+    catalog = catalog.select(
+        [
+            pl.col("product_id").alias(ITEM_ID),
+            pl.col("product_name").alias("title"),
+            pl.col("product_class"),
+            pl.col("category hierarchy").alias("category_hierarchy"),
+            pl.col("product_description"),
+            pl.col("product_features"),
+            *NUMERIC_PRODUCT_COLUMNS,
+        ]
+    ).sort(ITEM_ID)
+    validate_catalog(catalog, require_title=True)
+    return catalog
+
+
+def _verify_pinned_file(path: Path, source_mode: str, filename: str) -> None:
+    if source_mode not in WANDS_SOURCE_MODES:
+        raise ValueError(
+            f"source_mode must be one of {WANDS_SOURCE_MODES}, got {source_mode!r}"
+        )
+    if source_mode == "pinned":
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        expected = WANDS_PINNED_SHA256[filename]
+        if digest != expected:
+            raise ValueError(
+                f"{filename} SHA256 {digest} does not match pinned revision "
+                f"{WANDS_REVISION} ({expected})"
+            )
+
+
+def load_wands_catalog(
+    *,
+    processed_dir: str | Path | None = None,
+    raw_dir: str | Path | None = None,
+    source_mode: str = "pinned",
+) -> pl.DataFrame:
+    """Загрузить только каталог: из processed Parquet или из product.csv."""
+    if source_mode not in WANDS_SOURCE_MODES:
+        raise ValueError(
+            f"source_mode must be one of {WANDS_SOURCE_MODES}, got {source_mode!r}"
+        )
+    if processed_dir is not None:
+        path = Path(processed_dir) / "catalog.parquet"
+        if path.exists():
+            catalog = pl.read_parquet(path)
+            validate_catalog(catalog, require_title=True)
+            return catalog
+    if raw_dir is None:
+        raise FileNotFoundError(
+            "No processed catalog.parquet and raw_dir is not provided"
+        )
+    path = Path(raw_dir) / "product.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"Не найден исходный файл WANDS: {path}")
+    _verify_pinned_file(path, source_mode, "product.csv")
+    products = pl.read_csv(path, separator="\t", infer_schema=False)
+    return _build_catalog(products)
+
+
+def load_wands_requests(
+    *,
+    processed_dir: str | Path | None = None,
+    raw_dir: str | Path | None = None,
+    source_mode: str = "pinned",
+) -> pl.DataFrame:
+    """Загрузить только запросы: из processed Parquet или из query.csv."""
+    if source_mode not in WANDS_SOURCE_MODES:
+        raise ValueError(
+            f"source_mode must be one of {WANDS_SOURCE_MODES}, got {source_mode!r}"
+        )
+    if processed_dir is not None:
+        path = Path(processed_dir) / "requests.parquet"
+        if path.exists():
+            requests = pl.read_parquet(path)
+            validate_requests(requests, require_query_text=True)
+            return requests
+    if raw_dir is None:
+        raise FileNotFoundError(
+            "No processed requests.parquet and raw_dir is not provided"
+        )
+    path = Path(raw_dir) / "query.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"Не найден исходный файл WANDS: {path}")
+    _verify_pinned_file(path, source_mode, "query.csv")
+    queries = pl.read_csv(path, separator="\t", infer_schema=False)
+    return _build_requests(queries)
+
+
 def build_wands_dataset(
     raw_dir: str | Path,
     *,
@@ -177,10 +287,8 @@ def build_wands_dataset(
         _require_columns(frame, RAW_COLUMNS[key], key)
 
     # Проверки до удаления строк.
-    _check_key(queries, "query_id", "queries", unique=True)
-    _require_non_empty_text(queries, "query", "queries")
-    _check_key(products, "product_id", "products", unique=True)
-    _require_non_empty_text(products, "product_name", "products")
+    requests = _build_requests(queries)
+    catalog = _build_catalog(products)
 
     _check_key(raw_labels, "id", "labels")
     _check_key(raw_labels, "query_id", "labels")
@@ -234,29 +342,6 @@ def build_wands_dataset(
         .unique(subset=["query_id", "product_id"], keep="first", maintain_order=True)
     )
 
-    requests = queries.select(
-        [
-            pl.col("query_id").alias(REQUEST_ID),
-            pl.col("query").alias("query_text"),
-            pl.col("query_class"),
-        ]
-    ).sort(REQUEST_ID)
-
-    catalog = products
-    for col in NUMERIC_PRODUCT_COLUMNS:
-        catalog = catalog.with_columns(_numeric_series(products, col))
-    catalog = catalog.select(
-        [
-            pl.col("product_id").alias(ITEM_ID),
-            pl.col("product_name").alias("title"),
-            pl.col("product_class"),
-            pl.col("category hierarchy").alias("category_hierarchy"),
-            pl.col("product_description"),
-            pl.col("product_features"),
-            *NUMERIC_PRODUCT_COLUMNS,
-        ]
-    ).sort(ITEM_ID)
-
     judgments = (
         clean_raw.select(
             [
@@ -270,8 +355,6 @@ def build_wands_dataset(
         .sort([REQUEST_ID, ITEM_ID])
     )
 
-    validate_requests(requests, require_query_text=True)
-    validate_catalog(catalog, require_title=True)
     validate_judgments(judgments, requests, label_map.values(), catalog)
 
     return RankingDataset(

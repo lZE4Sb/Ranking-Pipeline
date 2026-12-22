@@ -253,6 +253,10 @@ def predict_ranker(
     names = list(feature_names)
     _validate_key_frame(features, "features")
     X = extract_feature_matrix(features, names)
+    if features.height == 0:
+        return pl.DataFrame(
+            schema={REQUEST_ID: pl.String, ITEM_ID: pl.String, "score": pl.Float64}
+        )
     scores = np.asarray(model.predict(X), dtype=np.float64)
     if scores.shape != (features.height,):
         raise ValueError(

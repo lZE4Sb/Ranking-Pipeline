@@ -152,14 +152,22 @@ python -m main --config configs/wands_search.yaml --stage evaluate
 ```
 
 Выходы сохраняются в `outputs/wands/search/{full,debug}/`: `requests.parquet`,
-`catalog_texts.parquet`, `candidates.parquet` (top-K BM25), `scores.parquet`
-(исходный `source_rank` и новый `ranker_rank`), `top10_bm25.parquet`,
-`top10_ranked.parquet`, `config.yaml`, `metadata.json` и отдельные отчёты
-`judged_pool/{summary.json,per_request.parquet}` и
-`full_catalog/{summary.json,per_request.parquet}`. Стадия `rank` читает
-сохранённые пары/тексты и артефакт ранкера, не строит индекс и не использует
-разметку или обучение. У training (`configs/wands_ranker.yaml`) профили
+`catalog_texts.parquet`, `candidates.parquet` (top-K BM25, K=`retrieval.k`),
+`scores.parquet` (исходный `source_rank` и новый `ranker_rank`),
+`top{L}_bm25.parquet`, `top{L}_ranked.parquet` (L=`search.top_k`), `config.yaml`,
+`metadata.json` и отдельные отчёты `judged_pool/{summary.json,per_request.parquet}`
+и `full_catalog/{summary.json,per_request.parquet}`. Для профиля 100/10 это
+`top10_*`. Стадия `rank` читает сохранённые пары/тексты и артефакт ранкера, не
+строит индекс и не использует разметку или обучение; входные файлы проверяются
+по SHA256 из metadata. У training (`configs/wands_ranker.yaml`) профили
 разделены: `search` и `model` в одном конфиге запрещены.
+
+В `full_catalog/summary.json` блок `recall_analysis` привязан к бюджету
+кандидатов K=`retrieval.k` и финальной глубине L=`search.top_k`: поля
+`candidate_budget`, `final_k`, `recall_at_budget_*`, `recall_at_final_k_*`
+(для 100/10 дополнительно сохранены прежние имена `recall100_*`/`recall10_*`).
+`search_query(cfg, "...")` для новой фразы при отсутствии кеша читает только
+каталог (`product.csv`); при явно переданном `catalog` исходники не требуются.
 
 Независимый вызов для новой фразы и для внешней таблицы пар:
 

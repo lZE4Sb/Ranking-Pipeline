@@ -279,6 +279,22 @@ def test_debug_search_does_not_overwrite_full(tmp_path):
     )
 
 
+def test_search_query_top_k_and_zero_pairs_guards(tmp_path):
+    cfg = load_config("configs/wands_search.yaml")
+    cfg.data.raw_dir = str(tmp_path / "missing_raw")
+    cfg.data.processed_dir = str(tmp_path / "missing_processed")
+    for bad in (0, -1, 1.5, "3", True):
+        with pytest.raises(ValueError, match="top_k"):
+            search_query(cfg, "phrase", top_k=bad)
+
+    empty_keys = pl.DataFrame(
+        schema={"request_id": pl.String, "item_id": pl.String}
+    )
+    result = rank_new_pairs(cfg, empty_keys)
+    assert result.height == 0
+    assert result.columns == ["request_id", "item_id", "score"]
+
+
 @pytest.mark.skipif(
     not (Path(__file__).resolve().parents[1] / "data" / "wands" / "raw" / "label.csv").exists(),
     reason="Локальные исходники WANDS недоступны",
