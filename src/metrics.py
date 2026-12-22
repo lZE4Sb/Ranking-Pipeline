@@ -53,9 +53,16 @@ def _validate_min_label(min_label) -> None:
 
 
 def _check_single_split(*frames: pl.DataFrame) -> None:
+    seen: set[str] = set()
     for frame in frames:
-        if "split" in frame.columns and frame["split"].n_unique() > 1:
-            raise ValueError("one metric calculation must cover exactly one split")
+        if "split" not in frame.columns:
+            continue
+        series = frame["split"]
+        if series.null_count() > 0:
+            raise ValueError("split column contains nulls")
+        seen.update(series.unique().to_list())
+    if len(seen) > 1:
+        raise ValueError("one metric calculation must cover exactly one split")
 
 
 def _validate_predictions(predictions: pl.DataFrame, ids: list[str]) -> None:
@@ -309,6 +316,18 @@ def ndcg_at_k(
     _check_single_split(predictions, judgments)
     sorted_all = _sorted_predictions(predictions, ids)
     judged = _prepare_judgments(judgments, ids)
+
+    if judged.height > 0:
+        min_label_value = judged[LABEL].min()
+        max_label_value = judged[LABEL].max()
+        if min_label_value < 0:
+            raise ValueError("NDCG labels must be non-negative")
+        try:
+            max_gain = 2.0 ** int(max_label_value)
+        except OverflowError as exc:
+            raise ValueError("NDCG label too large: gain overflows") from exc
+        if not math.isfinite(max_gain):
+            raise ValueError("NDCG label too large: gain overflows")
 
     pred_pairs = sorted_all.select([REQUEST_ID, ITEM_ID])
     judg_pairs = judged.select([REQUEST_ID, ITEM_ID])

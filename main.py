@@ -1,6 +1,8 @@
-"""Точка входа: загрузка и валидация конфига, установка seed, сводка по синтетике."""
+"""Точка входа: загрузка и валидация конфига, подготовка данных, сводки."""
 
+import argparse
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 import polars as pl
@@ -18,6 +20,16 @@ from src.env import seed_everything
 from src.metrics import METRICS, PROTOCOL_METRICS, evaluate_protocol
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
+
+
+@dataclass
+class PreparedDataset:
+    adapter: str
+    task: str
+    dataset: object
+    request_splits: pl.DataFrame
+    candidates: pl.DataFrame | None
+    judgments: pl.DataFrame
 
 
 def _section(root: DictConfig, name: str) -> DictConfig:
@@ -64,7 +76,7 @@ def _validate_data(root: DictConfig) -> None:
     if type(task) is not str or task not in VALID_TASKS:
         raise ValueError(f"data.task must be one of {sorted(VALID_TASKS)}, got {task!r}")
 
-    supported = {("synthetic", "search")}
+    supported = {("synthetic", "search"), ("wands", "search")}
     if (adapter, task) not in supported:
         raise NotImplementedError(
             f"adapter/task combination {adapter!r}/{task!r} is not implemented; "
@@ -90,7 +102,12 @@ def _validate_data(root: DictConfig) -> None:
     if not isinstance(split, DictConfig):
         raise TypeError(f"data.split must be a mapping, got {type(split).__name__}")
     fractions: dict[str, float] = {}
-    for name in ("train_fraction", "validation_fraction", "test_fraction", "debug_fraction"):
+    for name in (
+        "train_fraction",
+        "validation_fraction",
+        "test_fraction",
+        "debug_fraction",
+    ):
         value = _field(split, f"data.split.{name}")
         if not _is_number(value):
             raise TypeError(
@@ -184,17 +201,17 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     return cfg
 
 
-def run_synthetic(cfg: DictConfig) -> dict:
-    """Собрать, провалидировать и разбить синтетику; вернуть сводку по сплитам."""
+def prepare_dataset(cfg: DictConfig) -> PreparedDataset:
+    """Провалидировать и подготовить данные адаптера (пока synthetic/search)."""
     seed = cfg.general.seed
     debug = cfg.general.debug
     data_cfg = cfg.data
+    adapter = data_cfg.adapter
     task = data_cfg.task
-    split_cfg = data_cfg.split
 
-    if data_cfg.adapter != "synthetic" or task != "search":
+    if adapter != "synthetic" or task != "search":
         raise NotImplementedError(
-            f"adapter/task combination {data_cfg.adapter!r}/{task!r} is not implemented"
+            f"adapter/task combination {adapter!r}/{task!r} is not implemented"
         )
     labels = {str(name): data_cfg.labels[name] for name in data_cfg.labels}
     if labels != DEFAULT_LABELS:
@@ -203,31 +220,47 @@ def run_synthetic(cfg: DictConfig) -> dict:
         )
 
     ds = make_synthetic_dataset(seed=seed)
-    is_search = task == "search"
     validate_dataset(
         ds.requests,
         ds.candidates,
         ds.judgments,
-        allowed_labels=list(data_cfg.labels.values()),
-        catalog=ds.catalog if is_search else None,
-        require_query_text=is_search,
-        require_catalog=is_search,
+        allowed_labels=list(labels.values()),
+        catalog=ds.catalog,
+        require_query_text=True,
+        require_catalog=True,
     )
 
+    split_cfg = data_cfg.split
     request_splits = assign_splits(
         ds.requests,
         seed=seed,
         train_fraction=split_cfg.train_fraction,
         validation_fraction=split_cfg.validation_fraction,
         test_fraction=split_cfg.test_fraction,
-        group_column="query_text" if is_search else None,
+        group_column="query_text",
         debug=debug,
         debug_fraction=split_cfg.debug_fraction,
     )
-
     candidates = attach_split(ds.candidates, request_splits)
     judgments = attach_split(ds.judgments, request_splits)
+    return PreparedDataset(
+        adapter=adapter,
+        task=task,
+        dataset=ds,
+        request_splits=request_splits,
+        candidates=candidates,
+        judgments=judgments,
+    )
 
+
+def summarize_dataset(prepared: PreparedDataset) -> dict:
+    """Вернуть сводку по сплитам датасета (для synthetic — с диагностикой)."""
+    if prepared.adapter != "synthetic":
+        raise NotImplementedError(f"summarize is not implemented for {prepared.adapter!r}")
+
+    request_splits = prepared.request_splits
+    candidates = prepared.candidates
+    judgments = prepared.judgments
     candidate_pairs = candidates.select(["request_id", "item_id"])
     missed = judgments.filter(pl.col("label") > 0).join(
         candidate_pairs, on=["request_id", "item_id"], how="anti"
@@ -275,60 +308,73 @@ def run_synthetic(cfg: DictConfig) -> dict:
     return {"summary": summary, "empty_with_positive": empty_with_positive}
 
 
-def run_baselines(cfg: DictConfig) -> list[dict]:
-    """Сравнить constant/random baseline на синтетике по настроенным протоколам."""
+def _metric_record(
+    split: str, baseline: str, protocol: str, result
+) -> dict:
+    return {
+        "split": split,
+        "baseline": baseline,
+        "protocol": protocol,
+        "metric": result.metric,
+        "k": result.k,
+        "min_label": result.min_label,
+        "value": result.value,
+        "n_total": result.n_total,
+        "n_scored": result.n_scored,
+        "exclusions": result.exclusions,
+        "diagnostics": result.diagnostics,
+        "per_request": result.per_request,
+    }
+
+
+def run_synthetic(cfg: DictConfig, prepared: PreparedDataset | None = None) -> dict:
+    """Обёртка: подготовить synthetic-датасет и вернуть сводку."""
+    if prepared is None:
+        prepared = prepare_dataset(cfg)
+    return summarize_dataset(prepared)
+
+
+def run_baselines(
+    cfg: DictConfig, prepared: PreparedDataset | None = None
+) -> list[dict]:
+    """Сравнить constant/random baseline на подготовленном датасете."""
+    if prepared is None:
+        prepared = prepare_dataset(cfg)
+    if prepared.adapter != "synthetic":
+        raise NotImplementedError(f"baselines are not implemented for {prepared.adapter!r}")
+
     seed = cfg.general.seed
-    data_cfg = cfg.data
-    split_cfg = data_cfg.split
-    is_search = data_cfg.task == "search"
-
-    ds = make_synthetic_dataset(seed=seed)
-    validate_dataset(
-        ds.requests,
-        ds.candidates,
-        ds.judgments,
-        allowed_labels=list(data_cfg.labels.values()),
-        catalog=ds.catalog if is_search else None,
-        require_query_text=is_search,
-        require_catalog=is_search,
-    )
-    request_splits = assign_splits(
-        ds.requests,
-        seed=seed,
-        train_fraction=split_cfg.train_fraction,
-        validation_fraction=split_cfg.validation_fraction,
-        test_fraction=split_cfg.test_fraction,
-        group_column="query_text" if is_search else None,
-        debug=cfg.general.debug,
-        debug_fraction=split_cfg.debug_fraction,
-    )
-    candidates = attach_split(ds.candidates, request_splits)
-    judgments = attach_split(ds.judgments, request_splits)
-
     ks = list(cfg.metrics.ks)
     min_label = cfg.metrics.min_label
     full_names = list(cfg.metrics.protocols.get("full_catalog", []))
     judged_names = list(cfg.metrics.protocols.get("judged_pool", []))
 
-    rows = []
+    rows: list[dict] = []
     for split_name in ("train", "validation", "test"):
-        ids = request_splits.filter(pl.col("split") == split_name)[
+        ids = prepared.request_splits.filter(pl.col("split") == split_name)[
             "request_id"
         ].to_list()
         if not ids:
             continue
-        split_candidates = candidates.filter(pl.col("split") == split_name).select(
-            ["request_id", "item_id", "score"]
-        )
-        split_judgments = judgments.filter(pl.col("split") == split_name).select(
-            ["request_id", "item_id", "label"]
-        )
+        split_candidates = prepared.candidates.filter(
+            pl.col("split") == split_name
+        ).select(["request_id", "item_id", "score"])
+        split_judgments = prepared.judgments.filter(
+            pl.col("split") == split_name
+        ).select(["request_id", "item_id", "label"])
         pool_keys = split_judgments.select(["request_id", "item_id"])
         for baseline_name in ("constant", "random"):
-            full_preds = make_baseline(baseline_name, split_candidates, seed=seed)
-            pool_preds = make_baseline(baseline_name, pool_keys, seed=seed)
+            full_preds = (
+                make_baseline(baseline_name, split_candidates, seed=seed)
+                if full_names
+                else None
+            )
+            pool_preds = (
+                make_baseline(baseline_name, pool_keys, seed=seed)
+                if judged_names
+                else None
+            )
             for k in ks:
-                merged: dict[str, float | None] = {}
                 if full_names:
                     full = evaluate_protocol(
                         "full_catalog",
@@ -339,7 +385,10 @@ def run_baselines(cfg: DictConfig) -> list[dict]:
                         min_label=min_label,
                         metrics=full_names,
                     )
-                    merged.update({name: res.value for name, res in full.items()})
+                    for result in full.values():
+                        rows.append(
+                            _metric_record(split_name, baseline_name, "full_catalog", result)
+                        )
                 if judged_names:
                     judged = evaluate_protocol(
                         "judged_pool",
@@ -350,21 +399,26 @@ def run_baselines(cfg: DictConfig) -> list[dict]:
                         min_label=min_label,
                         metrics=judged_names,
                     )
-                    merged.update({name: res.value for name, res in judged.items()})
-                rows.append(
-                    {
-                        "split": split_name,
-                        "baseline": baseline_name,
-                        "k": k,
-                        "metrics": merged,
-                    }
-                )
+                    for result in judged.values():
+                        rows.append(
+                            _metric_record(split_name, baseline_name, "judged_pool", result)
+                        )
     return rows
 
 
-def main() -> None:
-    """Прочитать конфиг, провалидировать, установить seed и напечатать сводку."""
-    cfg = load_config()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Ranking pipeline entry point")
+    parser.add_argument("--config", default="config.yaml")
+    parser.add_argument("--debug", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> None:
+    """Прочитать конфиг, провалидировать, установить seed и напечатать сводки."""
+    args = parse_args(argv)
+    cfg = load_config(args.config)
+    if args.debug:
+        cfg.general.debug = True
     seed = cfg.general.seed
     debug = cfg.general.debug
 
@@ -374,7 +428,8 @@ def main() -> None:
     print(f"seed={seed}")
     print(f"debug={debug}")
 
-    result = run_synthetic(cfg)
+    prepared = prepare_dataset(cfg)
+    result = summarize_dataset(prepared)
     print("synthetic split summary:")
     for name, counts in result["summary"].items():
         print(
@@ -392,14 +447,13 @@ def main() -> None:
         )
 
     print("baseline summary:")
-    for row in run_baselines(cfg):
-        parts = []
-        for name, value in row["metrics"].items():
-            text = "null" if value is None else f"{value:.4f}"
-            parts.append(f"{name}={text}")
+    for row in run_baselines(cfg, prepared):
+        value = "null" if row["value"] is None else f"{row['value']:.4f}"
         print(
-            f"  {row['split']} | {row['baseline']} | k={row['k']} | "
-            + " ".join(parts)
+            f"  {row['split']} | {row['baseline']} | {row['protocol']} | "
+            f"{row['metric']}@{row['k']} | min_label={row['min_label']} | "
+            f"value={value} | n_scored={row['n_scored']}/{row['n_total']} | "
+            f"exclusions={row['exclusions']}"
         )
 
 

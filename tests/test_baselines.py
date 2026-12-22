@@ -93,7 +93,30 @@ def test_main_baseline_summary_reproducible_and_r3():
     cfg = load_config()
     first = run_baselines(cfg)
     second = run_baselines(cfg)
-    assert first == second
+
+    required = {
+        "split",
+        "baseline",
+        "protocol",
+        "metric",
+        "k",
+        "min_label",
+        "value",
+        "n_total",
+        "n_scored",
+        "exclusions",
+        "diagnostics",
+        "per_request",
+    }
+    for row in first:
+        assert required <= set(row)
+
+    assert len(first) == len(second)
+    for left, right in zip(first, second):
+        assert {k: v for k, v in left.items() if k != "per_request"} == {
+            k: v for k, v in right.items() if k != "per_request"
+        }
+        assert left["per_request"].equals(right["per_request"])
 
     validation = [
         row
@@ -102,10 +125,15 @@ def test_main_baseline_summary_reproducible_and_r3():
         and row["baseline"] == "constant"
         and row["k"] == 2
     ]
-    assert len(validation) == 1
-    metrics = validation[0]["metrics"]
-    assert metrics["recall"] == pytest.approx(0.0)
-    assert metrics["mrr"] == pytest.approx(0.0)
-    assert metrics["judged"] is None
+    by_metric = {row["metric"]: row for row in validation}
+    assert by_metric["recall"]["value"] == pytest.approx(0.0)
+    assert by_metric["mrr"]["value"] == pytest.approx(0.0)
+    assert by_metric["judged"]["value"] is None
     # judged_pool на полной разметке r3 даёт идеальный NDCG
-    assert metrics["ndcg"] == pytest.approx(1.0)
+    assert by_metric["ndcg"]["value"] == pytest.approx(1.0)
+    assert by_metric["recall"]["protocol"] == "full_catalog"
+    assert by_metric["ndcg"]["protocol"] == "judged_pool"
+    assert by_metric["recall"]["min_label"] == 1
+    assert by_metric["judged"]["min_label"] is None
+    assert by_metric["ndcg"]["min_label"] is None
+    assert by_metric["judged"]["exclusions"] == {"empty_output": 1}
