@@ -5,7 +5,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import re
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -75,6 +78,68 @@ def _read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_TOP_FILE_RE = re.compile(r"^top\d+_(bm25|ranked)\.parquet$")
+
+
+def _validate_run_id(run_id) -> str:
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id must be a non-empty string")
+    if len(run_id) > 128 or not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(
+            "run_id must be a single safe path component: "
+            "letters/digits/._- and start with alphanumeric"
+        )
+    return run_id
+
+
+def _staging_dir(parent: Path) -> Path:
+    parent.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=".staging-", dir=parent))
+
+
+def _publish_staging(staging: Path, output_dir: Path) -> None:
+    for src in list(staging.iterdir()):
+        dst = output_dir / src.name
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        elif dst.exists():
+            dst.unlink()
+        shutil.move(str(src), str(dst))
+    shutil.rmtree(staging, ignore_errors=True)
+
+
+def _remove_canonical_derived(output_dir: Path) -> None:
+    for name in ("scores.parquet", "top10_bm25.parquet", "top10_ranked.parquet"):
+        path = output_dir / name
+        if path.is_file():
+            path.unlink()
+    for path in output_dir.iterdir():
+        if path.is_file() and _TOP_FILE_RE.match(path.name):
+            path.unlink()
+    for directory in ("judged_pool", "full_catalog"):
+        path = output_dir / directory
+        if path.is_dir():
+            shutil.rmtree(path)
+
+
+def _mark_evaluation_stale(output_dir: Path, metadata: dict) -> bool:
+    existing_dirs = [
+        name
+        for name in ("judged_pool", "full_catalog")
+        if (output_dir / name).is_dir()
+    ]
+    if not existing_dirs:
+        return False
+    marker = {
+        "stale": True,
+        "reason": "rank updated scores; rerun evaluate",
+    }
+    for name in existing_dirs:
+        _write_json(output_dir / name / "stale.json", marker)
+    return True
+
+
 def _library_versions() -> dict:
     versions = {
         "python": __import__("platform").python_version(),
@@ -141,9 +206,6 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
 
     _check_prepared_consistency(cfg, prepared)
     output_dir = Path(output_dir) if output_dir is not None else default_search_output_dir(prepared.debug)
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     _val_ids, val_requests = _validation_requests(prepared)
     build_index_sec = 0.0
@@ -215,11 +277,18 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         "library_versions": _library_versions(),
     }
 
-    val_requests.write_parquet(output_dir / "requests.parquet")
-    catalog_texts.write_parquet(output_dir / "catalog_texts.parquet")
-    candidates.write_parquet(output_dir / "candidates.parquet")
-    OmegaConf.save(cfg, output_dir / "config.yaml")
-    _write_json(output_dir / "metadata.json", metadata)
+    staging = _staging_dir(output_dir)
+    try:
+        val_requests.write_parquet(staging / "requests.parquet")
+        catalog_texts.write_parquet(staging / "catalog_texts.parquet")
+        candidates.write_parquet(staging / "candidates.parquet")
+        OmegaConf.save(cfg, staging / "config.yaml")
+        _write_json(staging / "metadata.json", metadata)
+        _publish_staging(staging, output_dir)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _remove_canonical_derived(output_dir)
     return {
         "output_dir": output_dir,
         "metadata": metadata,
@@ -228,6 +297,28 @@ def run_retrieve(cfg, prepared, output_dir: str | Path | None = None, *, index=N
         "catalog_texts": catalog_texts,
         "index": index,
     }
+
+
+def _load_ranker_for_metadata(
+    metadata: dict, ranker_dir: Path, *, require_split: bool = True
+) -> LoadedRanker:
+    loaded = load_ranker_run(Path(ranker_dir))
+    artifact_metadata = loaded.metadata
+    if "debug" in metadata and bool(artifact_metadata.get("debug")) != bool(
+        metadata["debug"]
+    ):
+        raise ValueError(
+            "ranker artifact debug mode does not match search run: "
+            f"artifact={artifact_metadata.get('debug')}, run={metadata.get('debug')}"
+        )
+    if require_split and metadata.get("split_id") is not None and artifact_metadata.get(
+        "split_id"
+    ) != metadata.get("split_id"):
+        raise ValueError(
+            "ranker artifact split_id does not match search run split: "
+            f"artifact={artifact_metadata.get('split_id')}, run={metadata.get('split_id')}"
+        )
+    return loaded
 
 
 def _rank_frames(
@@ -239,25 +330,13 @@ def _rank_frames(
     metadata: dict,
     *,
     ranker_dir: Path,
+    loaded: LoadedRanker | None = None,
     run_metadata_existing: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
-    loaded: LoadedRanker = load_ranker_run(ranker_dir)
+    if loaded is None:
+        loaded = _load_ranker_for_metadata(metadata, ranker_dir)
     artifact_metadata = loaded.metadata
-    if "debug" in metadata and bool(artifact_metadata.get("debug")) != bool(
-        metadata["debug"]
-    ):
-        raise ValueError(
-            "ranker artifact debug mode does not match search run: "
-            f"artifact={artifact_metadata.get('debug')}, run={metadata.get('debug')}"
-        )
-    if metadata.get("split_id") is not None and artifact_metadata.get(
-        "split_id"
-    ) != metadata.get("split_id"):
-        raise ValueError(
-            "ranker artifact split_id does not match search run split: "
-            f"artifact={artifact_metadata.get('split_id')}, run={metadata.get('split_id')}"
-        )
 
     keys = candidates.select([REQUEST_ID, ITEM_ID])
     cat_requests = requests.sort(REQUEST_ID)
@@ -411,19 +490,39 @@ def run_rank(
         ranker_dir = _ranker_artifact_dir(cfg, bool(metadata["debug"]))
     else:
         ranker_dir = Path(ranker_dir)
-    for stale in ("judged_pool", "full_catalog"):
-        shutil.rmtree(output_dir / stale, ignore_errors=True)
-    metadata["stages"] = [s for s in metadata.get("stages", []) if s != "evaluate"]
-    return _rank_frames(
-        cfg,
-        output_dir,
-        candidates,
-        requests,
-        catalog_texts,
-        metadata,
-        ranker_dir=ranker_dir,
-        run_metadata_existing=True,
-    )
+    loaded = _load_ranker_for_metadata(metadata, ranker_dir)
+    metadata = dict(metadata)
+    metadata["stages"] = [
+        s for s in metadata.get("stages", []) if s not in ("rank", "evaluate")
+    ]
+    staging = _staging_dir(output_dir)
+    try:
+        result = _rank_frames(
+            cfg,
+            staging,
+            candidates,
+            requests,
+            catalog_texts,
+            metadata,
+            ranker_dir=ranker_dir,
+            loaded=loaded,
+            run_metadata_existing=True,
+        )
+        _publish_staging(staging, output_dir)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    result["output_dir"] = output_dir
+    _mark_evaluation_stale(output_dir, result["metadata"])
+    if metadata.get("evaluation") is not None:
+        updated = dict(result["metadata"])
+        evaluation = dict(updated.get("evaluation") or {})
+        evaluation["stale"] = True
+        evaluation["stale_reason"] = "rank updated scores; rerun evaluate"
+        updated["evaluation"] = evaluation
+        _write_json(output_dir / "metadata.json", updated)
+        result["metadata"] = updated
+    return result
 
 
 def rank_custom_candidates(
@@ -438,15 +537,28 @@ def rank_custom_candidates(
     top_k: int | None = None,
 ) -> dict:
     """Явно подать изменённую таблицу кандидатов как новый запуск с своим run_id."""
-    if not isinstance(run_id, str) or not run_id.strip():
-        raise ValueError("run_id must be a non-empty string")
+    run_id = _validate_run_id(run_id)
+    if top_k is not None:
+        if type(top_k) is not int or top_k <= 0:
+            raise ValueError("top_k must be a positive int")
+        cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        cfg.search.top_k = top_k
     debug = bool(cfg.general.debug)
     if output_dir is None:
-        output_dir = default_search_output_dir(debug) / "runs" / run_id
-    output_dir = Path(output_dir)
-    if output_dir.exists():
-        shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+        runs_root = (default_search_output_dir(debug) / "runs").resolve()
+        target = (runs_root / run_id).resolve()
+        if target.parent != runs_root:
+            raise ValueError("run_id escapes the runs root directory")
+        if target.exists():
+            raise FileExistsError(f"custom run_id already exists: {run_id}")
+        stage_parent = runs_root
+    else:
+        target = Path(output_dir)
+        if target.is_dir() and any(target.iterdir()):
+            raise FileExistsError(f"output_dir is already occupied: {target}")
+        if target.exists() and not target.is_dir():
+            raise FileExistsError(f"output_dir is a file: {target}")
+        stage_parent = target.parent
 
     r = cfg.retrieval
     req_df = requests.select([REQUEST_ID, "query_text"]).sort(REQUEST_ID)
@@ -456,7 +568,11 @@ def rank_custom_candidates(
     )
     cand_df = candidates.sort([REQUEST_ID, "source_rank"])
     needed_items = sorted(cand_df[ITEM_ID].unique().to_list())
-    texts = cat_df.filter(pl.col(ITEM_ID).is_in(needed_items)) if needed_items else pl.DataFrame(schema={ITEM_ID: pl.String, "title": pl.String})
+    texts = (
+        cat_df.filter(pl.col(ITEM_ID).is_in(needed_items))
+        if needed_items
+        else pl.DataFrame(schema={ITEM_ID: pl.String, "title": pl.String})
+    )
     if ranker_dir is None:
         ranker_dir = _ranker_artifact_dir(cfg, debug)
     loaded = load_ranker_run(Path(ranker_dir))
@@ -486,26 +602,32 @@ def rank_custom_candidates(
         "timings": {"build_index_sec": 0.0, "retrieve_sec": 0.0},
         "library_versions": _library_versions(),
     }
-    req_df.write_parquet(output_dir / "requests.parquet")
-    texts.write_parquet(output_dir / "catalog_texts.parquet")
-    cand_df.write_parquet(output_dir / "candidates.parquet")
-    OmegaConf.save(cfg, output_dir / "config.yaml")
-    _write_json(output_dir / "metadata.json", metadata)
-    if top_k is not None:
-        if type(top_k) is not int or top_k <= 0:
-            raise ValueError("top_k must be a positive int")
-        cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
-        cfg.search.top_k = top_k
-    return _rank_frames(
-        cfg,
-        output_dir,
-        cand_df,
-        req_df,
-        texts,
-        metadata,
-        ranker_dir=Path(ranker_dir),
-        run_metadata_existing=False,
-    )
+    staging = _staging_dir(stage_parent)
+    try:
+        req_df.write_parquet(staging / "requests.parquet")
+        texts.write_parquet(staging / "catalog_texts.parquet")
+        cand_df.write_parquet(staging / "candidates.parquet")
+        OmegaConf.save(cfg, staging / "config.yaml")
+        _write_json(staging / "metadata.json", metadata)
+        result = _rank_frames(
+            cfg,
+            staging,
+            cand_df,
+            req_df,
+            texts,
+            metadata,
+            ranker_dir=Path(ranker_dir),
+            loaded=loaded,
+            run_metadata_existing=False,
+        )
+        if target.exists() and target.is_dir():
+            target.rmdir()
+        shutil.move(str(staging), str(target))
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    result["output_dir"] = target
+    return result
 
 
 def _metric_records(
@@ -638,27 +760,6 @@ def run_evaluate(
             recs, frames = _metric_records("judged_pool", method, result)
             judged_pool_records.extend(recs)
             judged_pool_frames.extend(frames)
-    jp_dir = output_dir / "judged_pool"
-    jp_dir.mkdir(parents=True, exist_ok=True)
-    _write_json(
-        jp_dir / "summary.json",
-        {
-            "protocol": "judged_pool",
-            "split": "validation",
-            "n_requests": len(val_ids),
-            "metadata": {
-                "run_id": metadata.get("run_id"),
-                "split_id": metadata.get("split_id"),
-                "debug": debug,
-                "min_label": min_label,
-            },
-            "records": judged_pool_records,
-        },
-    )
-    pl.concat(judged_pool_frames, how="vertical").write_parquet(
-        jp_dir / "per_request.parquet"
-    )
-
     # full_catalog: BM25 top-K кандидаты и та же сотня после CatBoost.
     full_predictions = {
         "bm25": candidates.select(
@@ -688,9 +789,8 @@ def run_evaluate(
             full_records.extend(recs)
             full_frames.extend(frames)
 
-    fc_dir = output_dir / "full_catalog"
-    fc_dir.mkdir(parents=True, exist_ok=True)
     recall_analysis = None
+    cmp10 = None
     if "recall" in full_metrics and "100" in full_results and "10" in full_results:
         rec100_bm25 = full_results["100"]["bm25"]["recall"].per_request
         rec100_ranked = full_results["100"]["bm25_catboost"]["recall"].per_request
@@ -733,7 +833,6 @@ def run_evaluate(
                 (pl.col("status") == "scored") & (pl.col("value") == 0.0)
             )[REQUEST_ID].to_list()
         )
-        cmp10.write_parquet(fc_dir / "recall_comparison.parquet")
         recall_analysis = {
             "recall100_equal_before_after": True,
             "recall100_scored_requests": int(
@@ -746,33 +845,62 @@ def run_evaluate(
             "recall10_degraded": degraded,
         }
 
-    _write_json(
-        fc_dir / "summary.json",
-        {
-            "protocol": "full_catalog",
-            "split": "validation",
-            "n_requests": len(val_ids),
-            "metadata": {
-                "run_id": metadata.get("run_id"),
-                "split_id": metadata.get("split_id"),
-                "debug": debug,
-                "min_label": min_label,
-            },
-            "records": full_records,
-            "recall_analysis": recall_analysis,
-        },
-    )
-    pl.concat(full_frames, how="vertical").write_parquet(
-        fc_dir / "per_request.parquet"
-    )
-
     metadata = dict(metadata)
     stages = list(metadata.get("stages", []))
     if "evaluate" not in stages:
         stages.append("evaluate")
     metadata["stages"] = stages
     metadata["evaluate_timings"] = {}
-    _write_json(metadata_path, metadata)
+    staging = _staging_dir(output_dir)
+    try:
+        jp_dir = staging / "judged_pool"
+        fc_dir = staging / "full_catalog"
+        jp_dir.mkdir(parents=True, exist_ok=True)
+        fc_dir.mkdir(parents=True, exist_ok=True)
+        _write_json(
+            jp_dir / "summary.json",
+            {
+                "protocol": "judged_pool",
+                "split": "validation",
+                "n_requests": len(val_ids),
+                "metadata": {
+                    "run_id": metadata.get("run_id"),
+                    "split_id": metadata.get("split_id"),
+                    "debug": debug,
+                    "min_label": min_label,
+                },
+                "records": judged_pool_records,
+            },
+        )
+        pl.concat(judged_pool_frames, how="vertical").write_parquet(
+            jp_dir / "per_request.parquet"
+        )
+        if cmp10 is not None:
+            cmp10.write_parquet(fc_dir / "recall_comparison.parquet")
+        _write_json(
+            fc_dir / "summary.json",
+            {
+                "protocol": "full_catalog",
+                "split": "validation",
+                "n_requests": len(val_ids),
+                "metadata": {
+                    "run_id": metadata.get("run_id"),
+                    "split_id": metadata.get("split_id"),
+                    "debug": debug,
+                    "min_label": min_label,
+                },
+                "records": full_records,
+                "recall_analysis": recall_analysis,
+            },
+        )
+        pl.concat(full_frames, how="vertical").write_parquet(
+            fc_dir / "per_request.parquet"
+        )
+        _write_json(staging / "metadata.json", metadata)
+        _publish_staging(staging, output_dir)
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     return {
         "output_dir": output_dir,
         "judged_pool": judged_pool_records,
