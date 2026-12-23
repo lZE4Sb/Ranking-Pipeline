@@ -277,7 +277,9 @@ scores = rank_new_pairs(cfg, keys)  # без label
 (extras `dense`, `embeddings`, `hybrid` в `pyproject.toml`):
 
 ```powershell
-python -m pip install faiss-cpu==1.16.1 torch==2.16.0 sentence-transformers==6.3.0
+# Вариант установки для CPU
+python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.16.0
+python -m pip install bm25s==0.3.17 faiss-cpu==1.16.1 sentence-transformers==6.3.0
 python -m pip check
 ```
 
@@ -298,7 +300,14 @@ ID, текстам и параметрам (`data/wands/hybrid/cache`); моде
 `hybrid.run_id`; занятый каталог не заменяется. `hybrid.source_run_id` можно
 указать для ссылки на исходный запуск.
 
-Стадии и повторная оценка без модели, FAISS, индекса и сети:
+Кеш векторов v2 сверяет SHA-256 содержимого Parquet до чтения.
+При первом запуске generate после обновления векторы будут рассчитаны заново
+в новых файлах. Старые запуски сохраняются. Для evaluate по-прежнему хватает
+сохранённых таблиц. При ошибке контрольной суммы используйте отдельный
+dense.cache_dir и новый run_id. Профиль 08 измеряет Exact при min_label=2.
+
+Выберите all или последовательность стадий с отдельным свободным run_id.
+Повторная оценка выполняется без модели, FAISS, индекса и сети.
 
 ```powershell
 python -m main --config configs/wands_hybrid.yaml                 # all

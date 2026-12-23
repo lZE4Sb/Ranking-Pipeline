@@ -518,3 +518,52 @@ def test_hybrid_config_profile_and_validation():
     bad.dense.query_vectors_path = None
     with pytest.raises(TypeError, match="query_vectors_path"):
         _validate_hybrid(bad)
+
+
+def test_missing_validation_union_fails_before_publication(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    root = run_hybrid(cfg, _make_prepared(tmp_path))["output_dir"]
+    (root / "rrf_union_validation.parquet").unlink()
+    before = _sha(root / "metadata.json")
+    with pytest.raises(FileNotFoundError, match="rrf_union_validation"):
+        run_hybrid(cfg, stage="evaluate")
+    assert _sha(root / "metadata.json") == before
+
+
+def test_retrieve_cannot_change_existing_fusion_inputs(tmp_path, monkeypatch):
+    from src import hybrid
+
+    cfg = _make_cfg(tmp_path)
+    root = run_hybrid(cfg, _make_prepared(tmp_path))["output_dir"]
+    before = {p: _sha(p) for p in root.rglob("*") if p.is_file()}
+    real_retrieve = hybrid.dense_retrieve
+
+    def changed(*args, **kwargs):
+        return real_retrieve(*args, **kwargs).with_columns(pl.col("source_score") * 0.9)
+
+    monkeypatch.setattr(hybrid, "dense_retrieve", changed)
+    with pytest.raises(ValueError, match="candidate_checksums changed"):
+        run_hybrid(cfg, stage="retrieve")
+    assert {p: _sha(p) for p in root.rglob("*") if p.is_file()} == before
+
+
+def test_hybrid_exact_threshold(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    cfg.metrics.min_label = 1
+    with pytest.raises(ValueError, match="min_label"):
+        _validate_hybrid(cfg)
+
+
+def test_diagnostics_limit_recall_to_100():
+    from src.hybrid import _exact_diagnostics
+
+    judgments = pl.DataFrame({REQUEST_ID: ["q"], ITEM_ID: ["x"], LABEL: [2]})
+    diag = _exact_diagnostics(judgments, {"q": {"x": (101, 0.1)}})
+    assert diag["recall_100"] == 0.0
+    assert diag["exact_pairs_found"] == 1
+
+
+def test_fusion_retains_bm25_positive_score_contract():
+    zero = _candidate_frame([("q", "a", 1, 0.0)], "bm25")
+    with pytest.raises(ValueError, match="positive"):
+        fuse_rrf(zero, _candidate_frame([], "dense"))

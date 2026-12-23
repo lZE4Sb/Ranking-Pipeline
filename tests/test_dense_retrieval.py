@@ -317,3 +317,15 @@ def test_embeddings_prefix_cache_and_changed_texts(tmp_path):
             cache_dir=cache_dir,
             encoder=fake_encoder,
         )
+
+
+def test_cache_refuses_valid_vectors_reassigned_to_other_items(tmp_path):
+    kwargs = dict(
+        role="items", ids=["a", "b"], texts=["chair", "lamp"],
+        id_column=ITEM_ID, params=_embedding_params(tmp_path), cache_dir=tmp_path,
+        encoder=lambda texts: np.eye(2, dtype=np.float32),
+    )
+    frame, info = get_or_encode_vectors(**kwargs)
+    frame.with_columns(pl.col("vector").reverse()).write_parquet(info["cache_path"])
+    with pytest.raises(ValueError, match="cache checksum"):
+        get_or_encode_vectors(**kwargs)

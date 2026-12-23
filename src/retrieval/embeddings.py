@@ -20,7 +20,7 @@ BGE_MODEL = "BAAI/bge-small-en-v1.5"
 BGE_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
 BGE_DIM = 384
 BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
-EMBEDDING_CACHE_VERSION = "bge_cache_v1"
+EMBEDDING_CACHE_VERSION = "bge_cache_v2"
 
 
 def add_query_prefix(text: str, prefix: str) -> str:
@@ -119,6 +119,10 @@ def load_cached_vectors(
         return None
     if texts_sha256 is not None and meta.get("texts_sha256") != texts_sha256:
         return None
+    # Проверяем байты до использования. Одних ID и размерности недостаточно.
+    checksum = hashlib.sha256(parquet_path.read_bytes()).hexdigest()
+    if meta.get("cache_version") != EMBEDDING_CACHE_VERSION or meta.get("parquet_sha256") != checksum:
+        raise ValueError(f"embedding cache checksum mismatch: {parquet_path}")
     frame = pl.read_parquet(parquet_path)
     missing = [c for c in (id_column, "vector") if c not in frame.columns]
     if missing:
@@ -236,9 +240,7 @@ def get_or_encode_vectors(
             "cache_hit": True,
             "cache_key": key,
             "cache_path": str(_cache_paths(cache_dir, role, key)[0]),
-            "cache_sha256": hashlib.sha256(
-                _cache_paths(cache_dir, role, key)[0].read_bytes()
-            ).hexdigest(),
+            "cache_sha256": meta["parquet_sha256"],
             "texts_sha256": texts_sha,
             "role": role,
             "params": meta.get("params"),
@@ -314,6 +316,7 @@ def get_or_encode_vectors(
         },
         "tokenization": tok_info,
         "n_vectors": len(sorted_ids),
+        "parquet_sha256": hashlib.sha256(tmp_parquet.read_bytes()).hexdigest(),
     }
     tmp_meta.write_text(
         json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -324,7 +327,7 @@ def get_or_encode_vectors(
         "cache_hit": False,
         "cache_key": key,
         "cache_path": str(parquet_path),
-        "cache_sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(),
+        "cache_sha256": meta["parquet_sha256"],
         "texts_sha256": texts_sha,
         "role": role,
         "params": meta["params"],

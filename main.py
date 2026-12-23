@@ -643,6 +643,8 @@ def _validate_hybrid(root: DictConfig) -> None:
     protocols = _field(metrics, "metrics.protocols")
     if not isinstance(protocols, DictConfig):
         raise TypeError("metrics.protocols must be a mapping")
+    if metrics.min_label != 2 or root.data.labels.get("Exact") != 2:
+        raise ValueError("hybrid Exact diagnostics require metrics.min_label=2 and Exact=2")
     if "judged_pool" in protocols:
         raise ValueError("hybrid must not compare judged_pool on truncated lists")
     full = protocols.get("full_catalog")

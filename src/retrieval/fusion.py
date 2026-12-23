@@ -63,7 +63,7 @@ def _validate_source(
         k=source_limit,
         catalog=catalog,
         source_name=name,
-        positive_scores=False,
+        positive_scores=(name == SOURCE_BM25),
     )
 
 

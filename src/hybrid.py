@@ -138,19 +138,16 @@ def _publish_updates(staging: Path, root: Path) -> None:
 
 def _peak_memory_bytes() -> int | None:
     try:
-        import psutil
+        if sys.platform == "win32":
+            import psutil
 
-        info = psutil.Process().memory_info()
-        peak = getattr(info, "peak_wset", None)
-        return int(peak if peak is not None else info.rss)
-    except Exception:
-        try:
-            import resource
+            return int(psutil.Process().memory_info().peak_wset)
+        import resource
 
-            value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-            return value * 1024 if sys.platform != "darwin" else value
-        except Exception:
-            return None
+        value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return value if sys.platform == "darwin" else value * 1024
+    except (ImportError, AttributeError, OSError):
+        return None
 
 
 def _update_peak_memory(metadata: dict) -> None:
@@ -661,6 +658,9 @@ def _retrieve_stage(cfg, root: Path) -> dict:
 
 def _fusion_stage(cfg, root: Path) -> dict:
     metadata = _read_json(root / "metadata.json")
+    _verify_input_checksums(
+        root, metadata, ["requests_train.parquet", "requests_validation.parquet"]
+    )
     checks = metadata.get("candidate_checksums", {})
     frames: dict[tuple[str, str], pl.DataFrame] = {}
     for slice_name in (TRAIN, VALIDATION):
@@ -826,6 +826,10 @@ def _exact_diagnostics(judgments: pl.DataFrame, groups: dict) -> dict:
         exact[rid].add(iid)
     ids = sorted(exact)
     hits = {q: set(groups.get(q, {})) & exact[q] for q in ids}
+    at100 = {
+        q: {iid for iid, (rank, _) in groups.get(q, {}).items() if rank <= 100} & exact[q]
+        for q in ids
+    }
     at10 = {
         q: {
             iid
@@ -844,7 +848,7 @@ def _exact_diagnostics(judgments: pl.DataFrame, groups: dict) -> dict:
         "zero_hit_queries": int(sum(not hits[q] for q in ids)),
         "all_exact_found_queries": int(sum(hits[q] == exact[q] for q in ids)),
         "recall_10": fmean(len(at10[q]) / len(exact[q]) for q in ids) if ids else None,
-        "recall_100": fmean(len(hits[q]) / len(exact[q]) for q in ids) if ids else None,
+        "recall_100": fmean(len(at100[q]) / len(exact[q]) for q in ids) if ids else None,
         "oracle_recall_10": (
             fmean(min(10, len(hits[q])) / len(exact[q]) for q in ids)
             if ids
@@ -1050,6 +1054,7 @@ def _evaluate_stage(cfg, root: Path) -> dict:
     union_train = load_fusion(
         "rrf_union_train.parquet", "rrf_union_train_sha256"
     )
+    load_fusion("rrf_union_validation.parquet", "rrf_union_validation_sha256")
     union50_train = load_fusion(
         "rrf_50_50_union_train.parquet", "rrf_50_50_union_train_sha256"
     )
@@ -1190,10 +1195,7 @@ def _evaluate_stage(cfg, root: Path) -> dict:
         "validation_previously_used": True,
         "report_sha256": {name: _sha256_file(root / name) for name in report_files},
     }
-    updated["library_versions"] = {
-        **metadata.get("library_versions", {}),
-        **_library_versions(with_generation=False),
-    }
+    updated["evaluation"]["library_versions"] = _library_versions(with_generation=False)
     timings = dict(metadata.get("timings", {}))
     timings["evaluate_sec"] = time.perf_counter() - t_start
     updated["timings"] = timings
@@ -1325,6 +1327,8 @@ def run_hybrid(
             f"Нет metadata.json в {root}; сначала выполните generate или all"
         )
     metadata = _read_json(root / "metadata.json")
+    if metadata.get("run_id") != cfg.hybrid.run_id:
+        raise ValueError("hybrid run_id differs from saved run")
     if metadata.get("hybrid_config") != _config_snapshot(cfg):
         raise ValueError(
             "hybrid config differs from saved run; use a new run_id for all/generate"
@@ -1344,6 +1348,10 @@ def run_hybrid(
             updated["timings"]["evaluate_stage_sec"] = time.perf_counter() - t0
         else:
             raise ValueError(f"unsupported incremental stage {stage!r}")
+        # При изменении предыдущего шага оставшиеся в каталоге отчёты устареют.
+        for key in ("candidate_checksums", "fusion_checksums"):
+            if key in metadata and updated.get(key) != metadata[key]:
+                raise ValueError(f"{key} changed on replay. Use a new run_id.")
         _write_json(staging / "metadata.json", updated)
         _publish_updates(staging, root)
     except Exception:
