@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 from importlib.metadata import PackageNotFoundError, version as package_version
@@ -35,12 +36,15 @@ from src.benchmark.models import (
 )
 from src.data.contracts import ITEM_ID, LABEL, REQUEST_ID
 from src.features import FEATURE_COLUMNS, build_features
-from src.metrics import evaluate_protocol
 from src.ranking import load_ranker_run, predict_loaded_ranker
-from src.retrieval.bm25 import retrieve, score_pairs
+from src.retrieval.bm25 import catalog_sha256, retrieve, score_pairs
 
 KEYS = [REQUEST_ID, ITEM_ID]
 BENCHMARK_STAGES = ("all", "evaluate")
+VALIDATION_INPUTS = (
+    "metadata.json", "requests.parquet", "judgments.parquet",
+    "predictions_judged_pool.parquet", "predictions_full_catalog.parquet",
+)
 
 
 def _mode_name(debug: bool) -> str:
@@ -145,49 +149,17 @@ def _library_versions() -> dict:
 
 def _benchmark_config_snapshot(cfg) -> dict:
     b = cfg.benchmark
+    # Пути к исходным TSV и MLflow не нужны для автономной повторной оценки.
     return {
-        "run_id": str(b.run_id),
-        "models": [str(m) for m in b.models],
-        "fold_seed": int(b.get("fold_seed", cfg.general.seed)),
-        "folds": int(b.folds),
-        "top_k": int(b.top_k),
-        "pairlogit_max_pairs": int(b.pairlogit_max_pairs),
-        "retrieval": {
-            "name": str(cfg.retrieval.name),
-            "method": str(cfg.retrieval.method),
-            "k1": float(cfg.retrieval.k1),
-            "b": float(cfg.retrieval.b),
-            "k": int(cfg.retrieval.k),
-        },
-        "metrics": {
-            "ks": [int(k) for k in cfg.metrics.ks],
-            "min_label": int(cfg.metrics.min_label),
-            "names": [str(x) for x in cfg.metrics.names],
-            "protocols": {
-                str(p): [str(x) for x in vals]
-                for p, vals in cfg.metrics.protocols.items()
-            },
-        },
-        "catboost": {
-            "iterations": int(b.catboost.iterations),
-            "depth": int(b.catboost.depth),
-            "learning_rate": float(b.catboost.learning_rate),
-            "random_seed": int(b.catboost.random_seed),
-            "thread_count": int(b.catboost.thread_count),
-            "task_type": str(b.catboost.task_type),
-        },
-        "lightgbm": {
-            "n_estimators": int(b.lightgbm.n_estimators),
-            "learning_rate": float(b.lightgbm.learning_rate),
-            "num_leaves": int(b.lightgbm.num_leaves),
-            "max_depth": int(b.lightgbm.max_depth),
-            "random_state": int(b.lightgbm.random_state),
-            "n_jobs": int(b.lightgbm.n_jobs),
-            "deterministic": bool(b.lightgbm.deterministic),
-            "force_col_wise": bool(b.lightgbm.force_col_wise),
-            "verbosity": int(b.lightgbm.verbosity),
-            "label_gain": [int(x) for x in b.lightgbm.label_gain],
-        },
+        "seed": int(cfg.general.seed),
+        "data": {key: value for key, value in OmegaConf.to_container(
+            cfg.data, resolve=True
+        ).items() if key not in {"raw_dir", "processed_dir"}},
+        "retrieval": OmegaConf.to_container(cfg.retrieval, resolve=True),
+        "metrics": OmegaConf.to_container(cfg.metrics, resolve=True),
+        **{key: value for key, value in OmegaConf.to_container(
+            b, resolve=True
+        ).items() if key not in {"output_root", "mlflow"}},
     }
 
 
@@ -345,8 +317,40 @@ def _refit_final_models(
     return results
 
 
+def _load_reference(cfg, prepared):
+    path = cfg.benchmark.get("validation_reference_artifact")
+    if not path:
+        return None
+    ref = Path(path)
+    if not ref.is_dir():
+        raise FileNotFoundError(f"validation_reference_artifact not found: {ref}")
+    loaded = load_ranker_run(ref)
+    if loaded.feature_schema_version != "query_title_overlap_v1":
+        raise ValueError("validation reference must use feature schema v1")
+    if loaded.model.get_param("loss_function") != "QuerySoftMax":
+        raise ValueError("validation reference must use QuerySoftMax")
+    expected = {
+        "loss_function": "QuerySoftMax",
+        "adapter": prepared.adapter, "task": prepared.task, "debug": prepared.debug,
+        "split_id": prepared.split_id, "split_seed": prepared.split_seed,
+        "source_mode": prepared.source_mode, "raw_fingerprint": prepared.raw_fingerprint,
+        "catalog_sha256": catalog_sha256(prepared.dataset.catalog),
+    }
+    for key, value in expected.items():
+        if key not in loaded.metadata or loaded.metadata[key] != value:
+            raise ValueError(f"validation reference mismatch: {key}")
+    parent = ref.parent / "metadata.json"
+    if parent.is_file():
+        run = _read_json(parent)
+        if "artifact_manifest" in run or "format_version" in run:
+            entry = run.get("artifact_manifest", {}).get("v1", {})
+            if entry.get("metadata_sha256") != _sha256_file(ref / "metadata.json"):
+                raise ValueError("validation reference differs from feature manifest")
+    return loaded
+
+
 def _build_validation_predictions(
-    cfg, prepared, inputs, selected_methods: list[str], staging: Path
+    cfg, prepared, inputs, selected_methods: list[str], staging: Path, loaded
 ) -> dict:
     val_ids = sorted(
         prepared.request_splits.filter(pl.col("split") == "validation")[
@@ -395,15 +399,7 @@ def _build_validation_predictions(
 
     reference_note = {"status": "not_configured"}
     reference_path = cfg.benchmark.get("validation_reference_artifact", None)
-    if reference_path:
-        ref_dir = Path(str(reference_path))
-        if not ref_dir.exists():
-            raise FileNotFoundError(
-                f"validation_reference_artifact not found: {ref_dir}"
-            )
-        loaded = load_ranker_run(ref_dir)
-        if loaded.feature_schema_version != "query_title_overlap_v1":
-            raise ValueError("validation reference must use feature schema v1")
+    if loaded is not None:
         ref_name = "previous_QuerySoftMax"
         judged_preds[ref_name] = predict_loaded_ranker(loaded, val_judged_features)
         full_preds[ref_name] = predict_loaded_ranker(loaded, val_cand_features)
@@ -425,6 +421,7 @@ def _build_validation_predictions(
     per_request = pl.concat(frames, how="vertical")
     validation_dir = staging / "validation"
     validation_dir.mkdir(parents=True, exist_ok=True)
+    val_requests.write_parquet(validation_dir / "requests.parquet")
     val_judgments.write_parquet(validation_dir / "judgments.parquet")
     # Сохраняем прогнозы для повторной оценки без fit/индекса.
     for protocol, method_preds in predictions.items():
@@ -433,37 +430,20 @@ def _build_validation_predictions(
             rows.append(frame.with_columns(pl.lit(method).alias("method")))
         combined = pl.concat(rows, how="vertical")
         combined.write_parquet(validation_dir / f"predictions_{protocol}.parquet")
-    _write_json(
-        validation_dir / "metadata.json",
-        {
-            "slice": "validation",
-            "previously_used": True,
-            "note": (
-                "validation ранее использовался для анализа; это не независимая "
-                "финальная оценка, test остаётся закрытым"
-            ),
-            "test_used": False,
-            "n_requests": len(val_ids),
-            "methods": list(judged_preds.keys()),
-            "reference": reference_note,
-        },
-    )
-    return {
-        "records": records,
-        "per_request": per_request,
-        "metadata": {
-            "slice": "validation",
-            "previously_used": True,
-            "note": (
-                "validation ранее использовался для анализа; это не независимая "
-                "финальная оценка, test остаётся закрытым"
-            ),
-            "test_used": False,
-            "n_requests": len(val_ids),
-            "methods": list(judged_preds.keys()),
-            "reference": reference_note,
-        },
+    metadata = {
+        "slice": "validation",
+        "previously_used": True,
+        "note": (
+            "validation ранее использовался для анализа; это не независимая "
+            "финальная оценка, test остаётся закрытым"
+        ),
+        "test_used": False,
+        "n_requests": len(val_ids),
+        "methods": list(judged_preds.keys()),
+        "reference": reference_note,
     }
+    _write_json(validation_dir / "metadata.json", metadata)
+    return {"records": records, "per_request": per_request, "metadata": metadata}
 
 
 def _write_benchmark_reports(
@@ -477,7 +457,7 @@ def _write_benchmark_reports(
         "run_id": metadata.get("run_id"),
         "split_id": metadata.get("split_id"),
         "debug": metadata.get("debug"),
-        "scope": "train_oof_3fold",
+        "scope": f"train_oof_{cfg.benchmark.folds}fold",
         "fold_metadata": metadata.get("fold_metadata"),
         "methods": methods,
         "feature_names": metadata.get("feature_names"),
@@ -542,17 +522,15 @@ def _write_benchmark_reports(
 
 
 def _compute_validation_from_saved(
-    cfg, root: Path, staging: Path
-) -> dict | None:
+    cfg, root: Path
+) -> dict:
     vdir = root / "validation"
     judgments_path = vdir / "judgments.parquet"
     jp_path = vdir / "predictions_judged_pool.parquet"
     fc_path = vdir / "predictions_full_catalog.parquet"
-    if not (judgments_path.exists() and jp_path.exists() and fc_path.exists()):
-        return None
     judgments = pl.read_parquet(judgments_path)
     metadata = _read_json(vdir / "metadata.json")
-    ids = sorted(judgments[REQUEST_ID].unique().to_list())
+    ids = sorted(pl.read_parquet(vdir / "requests.parquet")[REQUEST_ID].to_list())
     predictions = {}
     methods = metadata.get("methods", [])
     for protocol, path in (
@@ -617,7 +595,7 @@ def _log_mlflow(
         mlflow.log_params(
             {
                 "run_id": str(metadata["run_id"]),
-                "scope": "train_oof_3fold",
+                "scope": f"train_oof_{cfg.benchmark.folds}fold",
                 "n_folds": int(cfg.benchmark.folds),
                 "fold_seed": int(metadata["fold_seed"]),
                 "split_id": str(metadata.get("split_id")),
@@ -702,6 +680,8 @@ def _validate_saved_benchmark(cfg, root: Path) -> dict:
     if not meta_path.exists():
         raise FileNotFoundError(f"Нет metadata.json: {root}")
     metadata = _read_json(meta_path)
+    if metadata.get("format_version") != 2:
+        raise ValueError("Unverified legacy benchmark. Run all with a new run_id.")
     snapshot = _benchmark_config_snapshot(cfg)
     if metadata.get("benchmark_config") != snapshot:
         raise ValueError(
@@ -709,6 +689,19 @@ def _validate_saved_benchmark(cfg, root: Path) -> dict:
         )
     if bool(metadata.get("debug")) != bool(cfg.general.debug):
         raise ValueError("benchmark debug mode differs from config")
+    for filename in VALIDATION_INPUTS:
+        path = root / "validation" / filename
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing validation input: {path}")
+        if _sha256_file(path) != metadata.get("validation_checksums", {}).get(filename):
+            raise ValueError(f"validation/{filename} checksum mismatch")
+    if _read_json(root / "validation" / "metadata.json") != metadata.get("validation"):
+        raise ValueError("validation metadata mismatch")
+    requests = pl.read_parquet(root / "requests.parquet")
+    if _frame_checksum(requests, [REQUEST_ID, "query_text"]) != metadata.get(
+        "checksums", {}
+    ).get("requests_sha256"):
+        raise ValueError("requests.parquet checksum mismatch")
     for key in (
         "folds_sha256",
         "judgments_sha256",
@@ -765,17 +758,18 @@ def _validate_saved_benchmark(cfg, root: Path) -> dict:
 
 def _peak_memory_info() -> dict:
     try:
+        if sys.platform in {"linux", "darwin"}:
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return {
+                "value_bytes": int(peak) * (1024 if sys.platform == "linux" else 1),
+                "method": "resource.getrusage(RUSAGE_SELF).ru_maxrss",
+            }
         import psutil
 
-        process = psutil.Process()
-        mem = process.memory_info()
-        peak = getattr(mem, "peak_wset", None)
-        if peak is None:
-            peak = getattr(mem, "rss", None)
-        return {
-            "value_bytes": int(peak) if peak is not None else None,
-            "method": "psutil.Process().memory_info().peak_wset (fallback rss)",
-        }
+        peak = psutil.Process().memory_info().peak_wset
+        return {"value_bytes": int(peak), "method": "psutil.Process().memory_info().peak_wset"}
     except Exception as exc:
         return {"value_bytes": None, "method": f"unavailable: {exc}"}
 
@@ -806,7 +800,7 @@ def _evaluate_stage(cfg, root: Path) -> dict:
     oof_result = evaluate_benchmark_oof(
         inputs, model_predictions, cfg, method_order=methods
     )
-    validation_result = _compute_validation_from_saved(cfg, root, root)
+    validation_result = _compute_validation_from_saved(cfg, root)
     eval_sec = time.perf_counter() - t0
     staging = _staging_dir(root.parent)
     try:
@@ -859,6 +853,7 @@ def run_benchmark(
         raise ValueError("stage all requires prepared dataset")
     _require_new_root(root)
     _check_prepared_consistency(cfg, prepared)
+    reference = _load_reference(cfg, prepared)
     staging = _staging_dir(root.parent)
     try:
         t_prep = time.perf_counter()
@@ -910,7 +905,7 @@ def run_benchmark(
         )
         final_models = _refit_final_models(cfg, inputs, selected_unique, staging)
         validation_result = _build_validation_predictions(
-            cfg, prepared, inputs, selected_unique, staging
+            cfg, prepared, inputs, selected_unique, staging, reference
         )
         eval_sec = time.perf_counter() - t0
 
@@ -991,7 +986,11 @@ def run_benchmark(
             "empty_outputs": oof_result["empty_outputs"],
             "empty_output_share": oof_result["empty_output_share"],
             "test_used": False,
-            "format_version": 1,
+            "format_version": 2,
+            "validation_checksums": {
+                name: _sha256_file(staging / "validation" / name)
+                for name in VALIDATION_INPUTS
+            },
         }
         OmegaConf.save(cfg, staging / "config.yaml")
         _write_benchmark_reports(

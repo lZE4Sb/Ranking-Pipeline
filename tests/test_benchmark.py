@@ -322,3 +322,95 @@ def test_integration_benchmark_a_pilot_numbers(tmp_path):
     assert info["bootstrap"]
     assert info["selection"]["full_catalog"]["method"] == "PairLogit:max_pairs=5000"
     assert info["selection"]["judged_pool"]["method"] == "PairLogit:max_pairs=5000"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("benchmark.pairlogit_max_pairs", 1, "pairlogit_max_pairs"),
+        ("benchmark.top_k", 5, "metrics.ks"),
+        ("metrics.protocols.full_catalog", ["mrr"], "recall"),
+        ("benchmark.lightgbm.objective", "regression", "model registry"),
+    ],
+)
+def test_inconsistent_profile_is_rejected(tmp_path, key, value, message):
+    from main import _validate_benchmark
+
+    cfg = _benchmark_cfg(tmp_path)
+    OmegaConf.update(cfg, key, value, merge=False)
+    with pytest.raises(ValueError, match=message):
+        _validate_benchmark(cfg)
+
+
+@pytest.mark.parametrize("mismatch", ["debug", "split_id", "loss_function"])
+def test_reference_checked_before_training(tmp_path, monkeypatch, mismatch):
+    from types import SimpleNamespace
+    from src.benchmark import pipeline
+
+    cfg = _benchmark_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    cfg.benchmark.validation_reference_artifact = str(tmp_path)
+    meta = {k: getattr(prepared, k) for k in (
+        "adapter", "task", "debug", "split_id", "split_seed", "source_mode", "raw_fingerprint"
+    )}
+    meta["loss_function"] = "QuerySoftMax"
+    meta[mismatch] = {"debug": True, "split_id": "other", "loss_function": "PairLogit"}[mismatch]
+    loaded = SimpleNamespace(
+        feature_schema_version="query_title_overlap_v1",
+        metadata=meta,
+        model=SimpleNamespace(get_param=lambda key: meta[key]),
+    )
+    monkeypatch.setattr(pipeline, "load_ranker_run", lambda path: loaded)
+    monkeypatch.setattr(pipeline, "prepare_benchmark_inputs", lambda *a, **k: pytest.fail("late check"))
+    with pytest.raises(ValueError, match="validation reference"):
+        run_benchmark(cfg, prepared)
+
+
+def test_evaluate_protects_validation_and_keeps_unjudged_requests(tmp_path):
+    from dataclasses import replace
+
+    cfg = _benchmark_cfg(tmp_path)
+    cfg.benchmark.models = ["QuerySoftMax"]
+    cfg.benchmark.folds = 2
+    prepared = prepare_dataset(cfg)
+    # Запрос без оценок тоже должен сохраниться в знаменателе при evaluate.
+    ids = prepared.request_splits.filter(pl.col("split") == "validation")["request_id"]
+    prepared = replace(prepared, judgments=prepared.judgments.filter(pl.col("request_id") != ids[0]))
+    info = run_benchmark(cfg, prepared)
+    root = info["output_dir"]
+    assert pl.read_parquet(root / "validation/requests.parquet").height == len(ids)
+    assert json.loads((root / "oof_summary.json").read_text(encoding="utf-8"))["metadata"]["scope"] == "train_oof_2fold"
+    result = run_benchmark(cfg, stage="evaluate")
+    assert result["validation"]["records"] == info["validation"]["records"]
+    assert all(r["n_total"] == len(ids) for r in result["validation"]["records"])
+    report = root / "validation/validation_summary.json"
+    before = report.read_bytes()
+    meta = (root / "metadata.json").read_bytes()
+    cfg.general.seed += 1
+    with pytest.raises(ValueError, match="config differs"):
+        run_benchmark(cfg, stage="evaluate")
+    cfg.general.seed -= 1
+    for name in (
+        "validation/predictions_full_catalog.parquet",
+        "validation/predictions_judged_pool.parquet",
+        "validation/requests.parquet",
+        "validation/judgments.parquet",
+        "validation/metadata.json",
+        "requests.parquet",
+    ):
+        path = root / name
+        original = path.read_bytes()
+        if name.startswith("validation/predictions"):
+            pl.read_parquet(path).with_columns((-pl.col("score")).alias("score")).write_parquet(path)
+        elif name == "requests.parquet":
+            pl.read_parquet(path).head(1).write_parquet(path)
+        else:
+            path.write_bytes(b"changed")
+        with pytest.raises(ValueError, match="checksum"):
+            run_benchmark(cfg, stage="evaluate")
+        path.unlink()
+        with pytest.raises(FileNotFoundError):
+            run_benchmark(cfg, stage="evaluate")
+        path.write_bytes(original)
+        assert report.read_bytes() == before
+        assert (root / "metadata.json").read_bytes() == meta

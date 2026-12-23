@@ -412,6 +412,11 @@ def _validate_benchmark(root: DictConfig) -> None:
         raise ValueError(f"benchmark.top_k must be a positive int, got {top_k!r}")
     if top_k > int(root["retrieval"]["k"]):
         raise ValueError("benchmark.top_k must be <= retrieval.k")
+    if top_k not in root.metrics.ks:
+        raise ValueError("benchmark.top_k must be in metrics.ks")
+    for protocol, metric in (("full_catalog", "recall"), ("judged_pool", "ndcg")):
+        if metric not in root.metrics.protocols.get(protocol, []):
+            raise ValueError(f"benchmark requires {metric} in metrics.protocols.{protocol}")
     folds = _field(b, "benchmark.folds")
     if type(folds) is not int or folds < 2:
         raise ValueError(f"benchmark.folds must be an int >= 2, got {folds!r}")
@@ -421,6 +426,10 @@ def _validate_benchmark(root: DictConfig) -> None:
     max_pairs = _field(b, "benchmark.pairlogit_max_pairs")
     if type(max_pairs) is not int or max_pairs <= 0:
         raise ValueError("benchmark.pairlogit_max_pairs must be a positive int")
+    for name in models:
+        limit = MODEL_REGISTRY[name].get("max_pairs")
+        if limit is not None and max_pairs != limit:
+            raise ValueError(f"benchmark.pairlogit_max_pairs must match {name}")
     output_root = _field(b, "benchmark.output_root")
     if type(output_root) is not str or not output_root.strip():
         raise TypeError("benchmark.output_root must be a non-empty str")
@@ -489,6 +498,8 @@ def _validate_benchmark(root: DictConfig) -> None:
     ):
         raise ValueError("benchmark.lightgbm.label_gain must be a list of ints")
 
+    if "loss_function" in catboost or "objective" in lightgbm:
+        raise ValueError("benchmark loss_function and objective are set by the model registry")
     mlflow = _field(b, "benchmark.mlflow")
     if not isinstance(mlflow, DictConfig):
         raise TypeError("benchmark.mlflow must be a mapping")

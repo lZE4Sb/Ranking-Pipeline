@@ -215,6 +215,19 @@ python -m pip install lightgbm==4.7.0 scikit-learn==1.9.1 mlflow==3.19.0 psutil=
 python -m pip check
 ```
 
+Перед первым запуском проверьте `benchmark.validation_reference_artifact`.
+Нужен каталог v1 с QuerySoftMax из 07a для тех же данных, разбиения и режима
+full/debug. При смене run_id укажите фактический путь. Для автономной проверки
+без сравнения с прежней моделью допустимо значение `null`.
+Фиксированному варианту PairLogit соответствует лимит 5000. Глубина
+`benchmark.top_k` должна входить в `metrics.ks`.
+
+Формат 2 сохраняет полный список запросов validation и контрольные суммы
+входов повторной оценки. Для запусков формата 1 сохраните старый каталог,
+выберите свободный `benchmark.run_id` и выполните `all` заново. Для
+`evaluate` используйте тот же профиль. Исходные TSV, модели и индекс при
+пересчёте не нужны.
+
 Запуск и повторная оценка из сохранённых прогнозов (без fit и индекса):
 
 ```powershell
@@ -233,8 +246,8 @@ bootstrap (10 000 повторов, seed 42) против BM25 и QuerySoftMax.
 
 Выходы: `outputs/wands/benchmark/full/benchmark_a/` — `folds.parquet`,
 `oof_summary.json`, `oof_table.parquet`, `oof_per_request.parquet`,
-`fold_results.json`, `bootstrap.json`, `predictions/`, `models/` (модели фолдов и
-переобученные финальные), `validation/` (явно помечен ранее использованный
+`fold_results.json`, `bootstrap.json`, `predictions/`, `models/` (модели фолдов),
+`final_models/` (переобученные модели), `validation/` (явно помечен ранее использованный
 срез, test закрыт), `metadata.json` с версиями, хешами, таймингами и пиковой
 памятью. MLflow пишет в локальное хранилище из конфига (`sqlite:///mlflow.db`,
 артефакты в `mlartifacts/`), родительский запуск серии и дочерние по методам.
