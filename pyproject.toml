@@ -32,12 +32,14 @@ dense = [
 embeddings = [
     "torch==2.16.0",
     "sentence-transformers==6.3.0",
+    "transformers==5.27.1",
 ]
 hybrid = [
     "bm25s==0.3.17",
     "faiss-cpu==1.16.1",
     "torch==2.16.0",
     "sentence-transformers==6.3.0",
+    "transformers==5.27.1",
 ]
 
 [tool.pytest.ini_options]
