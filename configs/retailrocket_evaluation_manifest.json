@@ -1,0 +1,47 @@
+{
+  "frozen_before_validation": true,
+  "dataset": "RetailRocket events.csv (CC BY-NC-SA 4.0, non-commercial experiment)",
+  "events_sha256": "3745aa83238b1e6d44d8fda209807899f420084398f94ddf745f3cbcfecbf9e7",
+  "events_bytes": 94237913,
+  "events_rows": 2756101,
+  "time_unit": "UTC milliseconds, cutoffs at 00:00 UTC",
+  "train_cutoffs_utc": ["2015-08-03T00:00:00Z", "2015-08-10T00:00:00Z", "2015-08-17T00:00:00Z"],
+  "validation_cutoff_utc": "2015-08-24T00:00:00Z",
+  "test_cutoff_utc_reserved_not_run": "2015-09-07T00:00:00Z",
+  "test_policy": "test cutoff and all later dates rejected; both test periods stay closed",
+  "windows": {
+    "history": "[T - 28 days, T)",
+    "catalog": "unique items with any event in H; availability disabled",
+    "personal_audience": "[T - 7 days, T), one request per user, including users without targets",
+    "personal_targets": "[T, T + 7 days), max label view=1/addtocart=2/transaction=3",
+    "item_requests": "first view timestamp per user in [T, T + 24 hours); one request per unique anchor at that timestamp; index snapshot T; as_of=t",
+    "item_targets": "first view timestamp strictly after t and strictly before t + 24 hours; next-time distinct items != anchor; label=1"
+  },
+  "filters": ["history dedup by (user_id, ts, item_id, event_type)", "candidates restricted to catalog T", "C anchor excluded through common admissibility including reserve", "targets outside catalog retained in judgments and in recall denominators"],
+  "budget": 100,
+  "sources": {
+    "personal": {
+      "pop": "unique users with view of item in H; score descending, item_id ascending; top 100",
+      "recent_then_pop": "unique user items from any event in H by last event time descending, item_id ascending, then pop backfill excluding selected",
+      "novel_only_pop": "full pop after removing all user history items from H, then top 100; evaluated only on novel targets"
+    },
+    "item": {
+      "pop": "unique users with view of item in H; top 100 after excluding anchor",
+      "coview_only": "directed view->view co-occurrence in H: max 20 previous views per user, 0 < ts_b - ts_a <= 1800000 ms, one voter per directed pair per user; counts descending, item_id ascending; top 100 no backfill",
+      "coview_then_pop": "coview prefix then pop backfill excluding anchor and selected IDs"
+    }
+  },
+  "coview": {"max_previous_views": 20, "window_ms": 1800000, "max_neighbors": 100, "one_vote_per_user_pair": true},
+  "metrics": {"recall_at": [10, 100], "mrr_at": [10], "min_label": 1, "score": "-final_rank", "denominator": "requests with at least one target; empty candidate list with target contributes 0; no implicit negatives"},
+  "diagnostics": ["n_requests", "n_scored", "n_no_target", "n_targets", "n_unreachable", "n_hit10", "n_hit100", "n_underfilled", "empty_outputs", "catalog_coverage", "backfill_share", "repeated-title and history checks for preparation"],
+  "sample_training_pairs": {
+    "only_split": "train",
+    "personal_source": "recent_then_pop",
+    "item_source": "coview_then_pop",
+    "positives": "all positive target pairs found in the saved candidate list",
+    "weak_negatives": {"random_without_replacement_max": 20, "first_by_rank_max": 20, "seed": 42},
+    "excluded": "missing positive pairs are not added to candidate lists"
+  },
+  "debug": "stable 10% whole requests via SHA-256(seed:request_id), history/catalog/neighbors unchanged",
+  "validation_use": "previously used validation cutoff 2015-08-24; no tuning on validation or test; model training not performed in stage 11"
+}

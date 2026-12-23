@@ -923,11 +923,158 @@ def _validate_policies(root: DictConfig) -> None:
         raise ValueError("policies metrics.ks must be [10]")
 
 
+def _validate_retailrocket(root: DictConfig) -> None:
+    if "retailrocket" not in root:
+        return
+    for other in (
+        "data",
+        "retrieval",
+        "metrics",
+        "model",
+        "search",
+        "feature_experiment",
+        "benchmark",
+        "hybrid",
+        "rerank",
+        "policies",
+    ):
+        if other in root:
+            raise ValueError(
+                f"retailrocket profile is isolated and cannot contain '{other}'"
+            )
+    _validate_general(root)
+    from src.retailrocket.io import parse_cutoff
+    from src.retailrocket.io import PINNED_EVENTS_SHA256
+
+    r = _section(root, "retailrocket")
+    task = _field(r, "retailrocket.task")
+    if task not in ("personal", "item"):
+        raise ValueError("retailrocket.task must be 'personal' or 'item'")
+    split = _field(r, "retailrocket.split")
+    if split not in ("train", "validation"):
+        raise ValueError("retailrocket.split must be 'train' or 'validation'")
+    cutoff = _field(r, "retailrocket.cutoff_utc")
+    parse_cutoff(cutoff)
+    output_root = _field(r, "retailrocket.output_root")
+    if type(output_root) is not str or not output_root.strip():
+        raise TypeError("retailrocket.output_root must be a non-empty str")
+    run_id = _field(r, "retailrocket.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
+    ):
+        raise ValueError("retailrocket.run_id must be a safe single path component")
+    source_run_id = r.get("source_run_id")
+    if source_run_id is not None and (
+        type(source_run_id) is not str
+        or not source_run_id
+        or source_run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", source_run_id)
+    ):
+        raise ValueError("retailrocket.source_run_id must be a safe path component")
+    data = _field(r, "retailrocket.data")
+    if not isinstance(data, DictConfig):
+        raise TypeError("retailrocket.data must be a mapping")
+    raw_path = data.get("raw_path")
+    if type(raw_path) is not str or not raw_path.strip():
+        raise TypeError("retailrocket.data.raw_path must be a non-empty str")
+    source_mode = data.get("source_mode")
+    if source_mode not in ("pinned", "local"):
+        raise ValueError("retailrocket.data.source_mode must be pinned or local")
+    if source_mode == "pinned":
+        sha = data.get("pinned_sha256") or PINNED_EVENTS_SHA256
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise ValueError("pinned_sha256 must be 64 lowercase hex chars")
+    else:
+        local_id = data.get("local_identity")
+        if type(local_id) is not str or not local_id.strip():
+            raise ValueError("local_identity is required for source_mode=local")
+
+    def positive_int(name: str, *, maximum: int | None = None) -> int:
+        value = _field(r, f"retailrocket.{name}")
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"retailrocket.{name} must be a positive int")
+        if maximum is not None and value > maximum:
+            raise ValueError(f"retailrocket.{name} must be <= {maximum}")
+        return value
+
+    history_days = positive_int("history_days")
+    positive_int("list_size")
+    positive_int("chunk_size")
+    if task == "personal":
+        active_days = positive_int("active_days", maximum=history_days)
+        positive_int("target_days")
+    else:
+        positive_int("request_hours")
+        positive_int("target_hours")
+        positive_int("coview_max_previous")
+        positive_int("coview_window_ms")
+
+    metrics = _field(r, "retailrocket.metrics")
+    if not isinstance(metrics, DictConfig):
+        raise TypeError("retailrocket.metrics must be a mapping")
+    ks = metrics.get("ks")
+    if not isinstance(ks, ListConfig) or len(ks) == 0:
+        raise ValueError("retailrocket.metrics.ks must be a non-empty list")
+    ks_set = set()
+    for k in ks:
+        if type(k) is not int or k <= 0:
+            raise ValueError("retailrocket.metrics.ks entries must be positive ints")
+        if k in ks_set:
+            raise ValueError("retailrocket.metrics.ks has duplicates")
+        ks_set.add(k)
+    if not {10, 100}.issubset(ks_set):
+        raise ValueError("retailrocket.metrics.ks must include 10 and 100")
+    if metrics.get("min_label") != 1:
+        raise ValueError("retailrocket.metrics.min_label must be 1")
+
+    sources = _field(r, "retailrocket.sources")
+    if not isinstance(sources, ListConfig) or len(sources) == 0:
+        raise ValueError("retailrocket.sources must be a non-empty list")
+    allowed_sources = (
+        {"pop", "recent_then_pop", "novel_only_pop"}
+        if task == "personal"
+        else {"pop", "coview_only", "coview_then_pop"}
+    )
+    seen = set()
+    for source in sources:
+        if source not in allowed_sources:
+            raise ValueError(f"unsupported retailrocket source {source!r} for {task}")
+        if source in seen:
+            raise ValueError(f"duplicate retailrocket source {source!r}")
+        seen.add(source)
+    sample = _field(r, "retailrocket.sample")
+    if not isinstance(sample, DictConfig):
+        raise TypeError("retailrocket.sample must be a mapping")
+    if type(sample.get("enabled")) is not bool:
+        raise TypeError("retailrocket.sample.enabled must be a bool")
+    sample_source = sample.get("source")
+    expected_sample_source = "recent_then_pop" if task == "personal" else "coview_then_pop"
+    if sample_source != expected_sample_source:
+        raise ValueError(
+            f"retailrocket.sample.source must be {expected_sample_source!r}"
+        )
+    if sample_source not in seen:
+        raise ValueError("retailrocket.sample.source must be in sources")
+    for key in ("random_negatives", "rank_negatives"):
+        value = sample.get(key)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"retailrocket.sample.{key} must be an int >= 0")
+    sample_seed = sample.get("seed")
+    if sample_seed is not None and type(sample_seed) is not int:
+        raise TypeError("retailrocket.sample.seed must be an int")
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
     if not isinstance(cfg, DictConfig):
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
+    if "retailrocket" in cfg:
+        _validate_retailrocket(cfg)
+        return cfg
     _validate_general(cfg)
     _validate_data(cfg)
     _validate_retrieval(cfg)
@@ -1591,12 +1738,14 @@ def parse_args(argv=None):
         "--stage",
         choices=[
             "generate",
+            "prepare",
             "retrieve",
             "fusion",
             "score",
             "rank",
             "rerank",
             "apply",
+            "sample",
             "evaluate",
             "all",
         ],
@@ -1619,6 +1768,31 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "retailrocket" in cfg:
+        from src.retailrocket.pipeline import run_retailrocket
+
+        if args.stage not in ("prepare", "retrieve", "evaluate", "sample", "all"):
+            raise ValueError(
+                "retailrocket supports --stage prepare/retrieve/evaluate/sample/all"
+            )
+        rr_info = run_retailrocket(cfg, stage=args.stage)
+        meta = rr_info["metadata"]
+        print(
+            f"retailrocket stage={args.stage} output={rr_info['output_dir']} "
+            f"task={meta.get('task')} cutoff={meta.get('cutoff_utc')} "
+            f"split={meta.get('split')} test_used={meta.get('test_used')}"
+        )
+        for key, value in meta.get("timings", {}).items():
+            if isinstance(value, (int, float)):
+                print(f"  {key}={value:.3f}")
+        for source, row in (rr_info.get("summary") or {}).items():
+            print(
+                f"  {source} | n={row.get('n_scored')}/{row.get('n_requests')} | "
+                f"R@10={row.get('recall_10')} R@100={row.get('recall_100')} "
+                f"MRR@10={row.get('mrr_10')}"
+            )
+        return
 
     if "benchmark" in cfg:
         from src.benchmark.pipeline import run_benchmark

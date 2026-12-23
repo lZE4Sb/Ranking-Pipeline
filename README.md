@@ -479,6 +479,64 @@ python -m main --config configs/wands_policies.yaml --stage evaluate
 политиками. Пустой профиль (все разнообразные политики и ограничения
 выключены) воспроизводит исходный top-K по ID и позициям. Test закрыт.
 
+## RetailRocket: временные срезы и первые источники (11a/11b)
+
+Профили `configs/retailrocket_personal.yaml` (задача A, рекомендации
+пользователю на дату T) и `configs/retailrocket_item.yaml` (задача C,
+прогноз следующего отличного товара после просмотра) изолированы от WANDS:
+в них нет `data`, `retrieval`, `metrics`, случайных долей сплита, `query_text`
+или BM25. Данные — только `events.csv` RetailRocket (CC BY-NC-SA 4.0,
+некоммерческий эксперимент; файл не коммитится, локально
+`data/retailrocket/raw/events.csv`, 94 237 913 байт, SHA-256
+`3745aa83...cfecbf9e7`; режим `pinned` проверяет хеш, `local` требует
+`local_identity`). Служебные даты: train T = 2015-08-03/10/17, validation
+2015-08-24, test 2015-09-07 зарезервирован и отклоняется. Дата T — 00:00 UTC;
+история H = [T − 28 суток, T), каталог — товары с любым событием в H
+(availability выключена), цели вне каталога остаются в judgments и в
+знаменателе Recall. `transactionid` не используется; события нормализуются:
+`view -> viewed`, `transaction -> purchased`, `addtocart -> addtocart`;
+дубли по (user_id, ts, item_id, event_type) удаляются.
+
+```powershell
+python -m main --config configs/retailrocket_personal.yaml              # all
+python -m main --config configs/retailrocket_personal.yaml --stage prepare
+python -m main --config configs/retailrocket_personal.yaml --stage retrieve
+python -m main --config configs/retailrocket_personal.yaml --stage evaluate
+python -m main --config configs/retailrocket_personal.yaml --stage sample
+```
+
+Для другой даты/режима создайте копию профиля с новым `run_id`, датой
+`cutoff_utc` и `split` (temp YAML вне репозитория); для debug
+`general.debug: true` берёт стабильные 10% целых запросов по
+SHA-256(seed:request_id), не обрезая H/каталог/соседей. Выходы:
+`outputs/retailrocket/{personal|item}/{full|debug}/{run_id}/` —
+`requests.parquet`, `catalog.parquet`, `history_events.parquet`,
+`judgments.parquet`, `diagnostics.json`, `candidates.parquet` (source,
+source_score, source_rank, final_rank, origin, backfilled, protocol),
+`metrics.json`, `per_request.parquet`, `summary.json`, `training_pairs.parquet`,
+`sample_stats.parquet`, `sample_diagnostics.json`, `metadata.json` (хеши,
+окна, версии, время, RAM). `retrieve` читает только requests/catalog/H и не
+читает judgments; `evaluate` работает по сохранённым спискам и метрикам
+`src/metrics.py` (Recall@10/100, MRR@10, min_label=1, score=−final_rank),
+агрегируя объединённый per_request по чанкам. `sample` разрешён только для
+train: все найденные позитивы из `recent_then_pop`/`coview_then_pop` плюс до 20
+случайных без возвращения и до 20 первых по рангу слабых негативов;
+пропущенные позитивы в выдачу не добавляются.
+
+Задача A: один запрос на пользователя с событием в [T−7d, T), цели в
+[T, T+7d) с максимальной меткой view=1/addtocart=2/transaction=3; источники
+`pop`, `recent_then_pop`, `novel_only_pop` (новый протокол с целями и выдачей
+без истории пользователя в H). Задача C: запросы по первому просмотру
+пользователя в [T, T+24h) (по запросу на каждый уникальный anchor в этот
+момент, `as_of=t`, `snapshot_ts=T`), цель — первый отличный просмотр строго
+после t и строго до t+24h; источники `pop`, `coview_only`, `coview_then_pop`;
+anchor исключается на всех путях через общий `check_admissibility`. Соседи:
+направленные переходы по view в H, не более 20 предыдущих просмотров,
+0 < Δt ≤ 1 800 000 мс, один голос пользователя на пару, сортировка по числу
+голосов и item_id, до 100 без добора. Фиксированные окна/источники/бюджеты/
+метрики сохранены в `configs/retailrocket_evaluation_manifest.json`.
+Test закрыт; validation 2015-08-24 помечена как ранее использованная.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;
