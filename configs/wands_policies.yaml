@@ -1,0 +1,50 @@
+general:
+  seed: 42
+  debug: false
+data:
+  adapter: wands
+  task: search
+  raw_dir: data/wands/raw
+  processed_dir: data/wands/processed
+  source_mode: pinned
+  labels: {Irrelevant: 0, Partial: 1, Exact: 2}
+  split:
+    train_fraction: 0.6
+    validation_fraction: 0.2
+    test_fraction: 0.2
+    debug_fraction: 0.1
+retrieval:
+  name: bm25
+  method: lucene
+  k1: 1.5
+  b: 0.75
+  k: 100
+metrics:
+  ks: [10]
+  min_label: 2
+  names: [recall, mrr, judged]
+  protocols:
+    full_catalog: [recall, mrr, judged]
+policies:
+  rerank_run: outputs/wands/rerank/full/ce_train_checked_01
+  catalog_path: data/wands/processed/catalog.parquet
+  output_root: outputs/wands/policies
+  run_id: policies_train_01
+  source_run_id: null
+  splits: [train]
+  head_size: 20
+  top_k: 10
+  sources:
+    - {name: bm25, kind: baseline, source: bm25}
+    - {name: dense_ce20, kind: reranked, source: dense, depth: 20}
+  diversity:
+    title_cap: {enabled: true, max_per_title: 1}
+    class_cap: {enabled: true, max_per_class: 3}
+    mmr: {enabled: true, lambda: 0.5}
+  restrictions:
+    availability: {enabled: false, on_missing: exclude}
+    forbidden_pairs: {enabled: false}
+    source_item_exclusion: {enabled: false}
+    history:
+      viewed: {mode: allow}
+      purchased: {mode: allow}

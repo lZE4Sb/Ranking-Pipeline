@@ -6,8 +6,14 @@ import json
 import math
 import re
 import sys
+import os
 from dataclasses import dataclass
 from pathlib import Path
+
+if sys.platform == "win32":
+    _conda_lib = Path(sys.prefix) / "Library" / "bin"
+    if _conda_lib.is_dir() and str(_conda_lib) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = str(_conda_lib) + os.pathsep + os.environ.get("PATH", "")
 
 import polars as pl
 from omegaconf import DictConfig, ListConfig, OmegaConf
@@ -788,6 +794,128 @@ def _validate_rerank(root: DictConfig) -> None:
         raise ValueError("rerank metrics.ks must include 10 and 100")
 
 
+def _validate_policies(root: DictConfig) -> None:
+    if "policies" not in root:
+        return
+    for other in ("model", "search", "feature_experiment", "benchmark", "hybrid", "rerank"):
+        if other in root:
+            raise ValueError(
+                "policies profile cannot be combined with model/search/"
+                "feature_experiment/benchmark/hybrid/rerank"
+            )
+    if "retrieval" not in root:
+        raise ValueError("policies profile requires retrieval/metrics context")
+    from src.policies.policy import parse_restrictions
+
+    p = _section(root, "policies")
+    for name in ("rerank_run", "catalog_path", "output_root"):
+        value = _field(p, f"policies.{name}")
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"policies.{name} must be a non-empty str")
+    run_id = _field(p, "policies.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
+    ):
+        raise ValueError("policies.run_id must be a safe single path component")
+    source_run_id = p.get("source_run_id")
+    if source_run_id is not None and (
+        type(source_run_id) is not str
+        or not source_run_id
+        or source_run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", source_run_id)
+    ):
+        raise ValueError("policies.source_run_id must be a safe path component or null")
+    splits = p.get("splits", ["train"])
+    if not isinstance(splits, ListConfig) or len(splits) == 0:
+        raise ValueError("policies.splits must be a non-empty list")
+    seen_splits: set[str] = set()
+    for split in splits:
+        if split not in ("train", "validation"):
+            raise ValueError("policies.splits may contain only train/validation")
+        if split in seen_splits:
+            raise ValueError(f"policies.splits has duplicate {split!r}")
+        seen_splits.add(split)
+    head_size = _field(p, "policies.head_size")
+    if type(head_size) is not int or head_size <= 0:
+        raise ValueError(f"policies.head_size must be a positive int, got {head_size!r}")
+    top_k = _field(p, "policies.top_k")
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError(f"policies.top_k must be a positive int, got {top_k!r}")
+    if top_k > head_size:
+        raise ValueError("policies.top_k must be <= policies.head_size")
+    sources = _field(p, "policies.sources")
+    if not isinstance(sources, ListConfig) or len(sources) == 0:
+        raise ValueError("policies.sources must be a non-empty list")
+    seen_names: set[str] = set()
+    for item in sources:
+        if not isinstance(item, DictConfig):
+            raise TypeError("policies.sources entries must be mappings")
+        name = item.get("name")
+        if type(name) is not str or not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise ValueError("policies.sources.name must be a safe non-empty string")
+        if name in seen_names:
+            raise ValueError(f"policies.sources has duplicate name {name!r}")
+        seen_names.add(name)
+        kind = item.get("kind")
+        if kind not in ("baseline", "reranked"):
+            raise ValueError("policies.sources.kind must be baseline or reranked")
+        source = item.get("source")
+        if source not in ("bm25", "dense", "rrf"):
+            raise ValueError(f"unsupported policies.sources.source {source!r}")
+        depth = item.get("depth")
+        if kind == "reranked":
+            if type(depth) is not int or depth <= 0:
+                raise ValueError("reranked source requires positive int depth")
+        elif depth is not None:
+            raise ValueError("baseline source must not define depth")
+
+    diversity = _field(p, "policies.diversity")
+    if not isinstance(diversity, DictConfig):
+        raise TypeError("policies.diversity must be a mapping")
+    title = diversity.get("title_cap", {})
+    cls = diversity.get("class_cap", {})
+    mmr = diversity.get("mmr", {})
+    for label, cfg_part in (("title_cap", title), ("class_cap", cls), ("mmr", mmr)):
+        if not isinstance(cfg_part, DictConfig):
+            raise TypeError(f"policies.diversity.{label} must be a mapping")
+        enabled = cfg_part.get("enabled", False)
+        if type(enabled) is not bool:
+            raise TypeError(f"policies.diversity.{label}.enabled must be a bool")
+    max_title = title.get("max_per_title", 1)
+    if type(max_title) is not int or max_title <= 0:
+        raise ValueError("title_cap.max_per_title must be a positive int")
+    max_class = cls.get("max_per_class", 3)
+    if type(max_class) is not int or max_class <= 0:
+        raise ValueError("class_cap.max_per_class must be a positive int")
+    lam = mmr.get("lambda", 0.5)
+    if not _is_number(lam) or not math.isfinite(lam) or not 0 <= lam <= 1:
+        raise ValueError("mmr.lambda must be finite in [0, 1]")
+    restrictions = _field(p, "policies.restrictions")
+    if not isinstance(restrictions, DictConfig):
+        raise TypeError("policies.restrictions must be a mapping")
+    parse_restrictions(restrictions)
+
+    metrics = _section(root, "metrics")
+    if int(metrics.min_label) != 2 or root.data.labels.get("Exact") != 2:
+        raise ValueError("policies requires metrics.min_label=2 and Exact=2")
+    protocols = _field(metrics, "metrics.protocols")
+    if not isinstance(protocols, DictConfig):
+        raise TypeError("metrics.protocols must be a mapping")
+    if set(protocols.keys()) != {"full_catalog"}:
+        raise ValueError("policies support only metrics.protocols.full_catalog")
+    full = protocols.get("full_catalog")
+    if not full or set(full) != {"recall", "mrr", "judged"}:
+        raise ValueError(
+            "policies metrics.protocols.full_catalog must be [recall, mrr, judged]"
+        )
+    ks = {int(k) for k in metrics.ks}
+    if 10 not in ks:
+        raise ValueError("policies metrics.ks must include 10")
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -804,6 +932,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     _validate_benchmark(cfg)
     _validate_hybrid(cfg)
     _validate_rerank(cfg)
+    _validate_policies(cfg)
     return cfg
 
 
@@ -1460,6 +1589,7 @@ def parse_args(argv=None):
             "score",
             "rank",
             "rerank",
+            "apply",
             "evaluate",
             "all",
         ],
@@ -1569,6 +1699,52 @@ def main(argv=None) -> None:
                 print(
                     f"  {row['method']} | {row['metric']}@{row['k']} | "
                     f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
+                )
+        return
+
+    if "policies" in cfg:
+        from src.policies.pipeline import run_policies
+
+        if args.stage not in ("apply", "evaluate", "all"):
+            raise ValueError("policies supports --stage apply/evaluate/all")
+        policy_info = run_policies(cfg, stage=args.stage)
+        print(f"policies stage={args.stage} output={policy_info['output_dir']}")
+        timings = policy_info["metadata"].get("timings", {})
+        for key in (
+            "inputs_sec",
+            "vectors_load_sec",
+            "apply_sec",
+            "evaluate_sec",
+            "evaluate_vectors_load_sec",
+            "all_total_sec",
+        ):
+            if key in timings and timings[key] is not None:
+                print(f"  {key}={timings[key]:.3f}")
+        if policy_info.get("summary"):
+            rows = policy_info["summary"]
+            if isinstance(rows, dict):
+                row_items = rows.items()
+            else:
+                row_items = (
+                    (f"{row.get('split')}|{row.get('source')}|{row.get('policy')}", row)
+                    for row in rows
+                )
+            for key, row in row_items:
+                def _fmt(value):
+                    return "null" if value is None else (
+                        f"{value:.6f}" if isinstance(value, float) else str(value)
+                    )
+
+                print(
+                    f"  {key} | recall@10={_fmt(row.get('recall_10'))} "
+                    f"mrr@10={_fmt(row.get('mrr_10'))} "
+                    f"judged@10={_fmt(row.get('judged_10'))} "
+                    f"ild@10={_fmt(row.get('ild_10'))} "
+                    f"repeats={row.get('repeated_title_queries')} "
+                    f"relaxed_q={row.get('relaxed_queries')} "
+                    f"relaxed_slots={row.get('relaxed_slots')} "
+                    f"underfilled={row.get('underfilled')} "
+                    f"missing_class_share={_fmt(row.get('missing_class_share'))}"
                 )
         return
 
