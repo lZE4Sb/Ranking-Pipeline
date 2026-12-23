@@ -54,6 +54,8 @@ def build_training_pairs(
     chunk_size: int,
 ) -> tuple[pl.DataFrame, pl.DataFrame, dict]:
     """Собрать пары из одного списка-источника; вернуть пары, статистику, диагностику."""
+    if split != "train":
+        raise ValueError("sampling requires train split")
     t0 = time.perf_counter()
     cand = candidates.filter(pl.col("source") == source).select(
         [REQUEST_ID, ITEM_ID, "final_rank", "source_score", "origin", "backfilled"]
@@ -71,8 +73,8 @@ def build_training_pairs(
     )
     valid_ids = positives.select(REQUEST_ID).unique()
     negatives_all = (
-        cand.join(goals.select([REQUEST_ID, ITEM_ID]), on=[REQUEST_ID, ITEM_ID], how="anti")
-        .join(valid_ids, on=REQUEST_ID, how="semi")
+        cand.join(valid_ids, on=REQUEST_ID, how="semi")
+        .join(goals.select([REQUEST_ID, ITEM_ID]), on=[REQUEST_ID, ITEM_ID], how="anti")
         .with_columns(
             pl.lit(task).alias("task"),
             pl.lit(split).alias("split"),
@@ -182,14 +184,16 @@ def build_training_pairs(
         ids.join(cand_count, on=REQUEST_ID, how="left")
         .join(goals_count, on=REQUEST_ID, how="left")
         .join(pos_count, on=REQUEST_ID, how="left")
-        .join(neg_counts, on=REQUEST_ID, how="left")
         .join(rand_stats, on=REQUEST_ID, how="left")
         .join(first_stats, on=REQUEST_ID, how="left")
         .with_columns(
             pl.col("n_candidates").fill_null(0).cast(pl.Int64),
             pl.col("goals_count").fill_null(0).cast(pl.Int64),
             pl.col("n_positives_found").fill_null(0).cast(pl.Int64),
-            pl.col("n_negatives_available").fill_null(0).cast(pl.Int64),
+            # Наличие слабых негативов и включение в обучающую выборку различны.
+            (pl.col("n_candidates").cast(pl.Int64).fill_null(0)
+             - pl.col("n_positives_found").cast(pl.Int64).fill_null(0))
+            .alias("n_negatives_available"),
             pl.col("random_taken").fill_null(0).cast(pl.Int64),
             pl.col("first_taken").fill_null(0).cast(pl.Int64),
             pl.col("random_probability").fill_null(0.0).cast(pl.Float64),
@@ -249,3 +253,18 @@ def build_training_pairs(
         "timings": {"sample_sec": time.perf_counter() - t0},
     }
     return pairs, stats, diagnostics
+
+
+def select_training_variant(pairs: pl.DataFrame, method: str) -> pl.DataFrame:
+    """Общие позитивы и ровно один вариант слабых негативов для одной выдачи."""
+    if method not in ("random_without_replacement", "first_by_rank"):
+        raise ValueError("unknown negative method")
+    if pairs.filter(pl.col("split").is_null() | (pl.col("split") != "train")).height:
+        raise ValueError("training requires train split")
+    selected = pairs.filter(
+        (pl.col("pair_kind") == "positive") |
+        ((pl.col("pair_kind") == "weak_negative") & (pl.col("negative_method") == method))
+    )
+    if selected.select([REQUEST_ID, ITEM_ID]).n_unique() != selected.height:
+        raise ValueError("duplicate training pair within one variant")
+    return selected.sort([REQUEST_ID, "final_rank", ITEM_ID])

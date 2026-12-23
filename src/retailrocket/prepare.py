@@ -14,6 +14,9 @@ from src.retailrocket.io import (
     DAY_MS,
     HOUR_MS,
     TARGET_LABEL,
+    TEST_CUTOFF_UTC,
+    TRAIN_CUTOFFS_UTC,
+    VALIDATION_CUTOFF_UTC,
     TYPE_TO_RAW,
     cutoff_ms,
     iso_utc,
@@ -84,6 +87,20 @@ def task_parameters(cfg) -> dict:
                 "coview_window_ms": int(r.coview_window_ms),
             }
         )
+    # Проверяем весь полуоткрытый интервал, включая окно запросов C.
+    end = params["horizon_end_ms"]
+    if end > cutoff_ms(TEST_CUTOFF_UTC):
+        raise ValueError("target horizon overlaps test")
+    if params["split"] == "train":
+        if end > cutoff_ms(VALIDATION_CUTOFF_UTC):
+            raise ValueError("training horizon overlaps validation")
+        if r.data.source_mode == "pinned" and cutoff not in TRAIN_CUTOFFS_UTC:
+            raise ValueError("unexpected pinned train cutoff")
+    elif params["split"] == "validation":
+        if r.data.source_mode == "pinned" and cutoff != VALIDATION_CUTOFF_UTC:
+            raise ValueError("unexpected pinned validation cutoff")
+    else:
+        raise ValueError("expected train or validation")
     return params
 
 
@@ -262,6 +279,13 @@ def _build_item(history: pl.DataFrame, future: pl.DataFrame, params: dict):
         .select(["user_id", "ts", "item_id"])
         .sort(["user_id", "ts", "item_id"])
     )
+    # Для C предмет цели может уже встречаться у пользователя до T.
+    # Проверяем только пары из целевого окна, а не все пары каталога.
+    seen_pairs = set(
+        history.select(["user_id", "item_id"])
+        .join(views_future.select(["user_id", "item_id"]), on=["user_id", "item_id"], how="semi")
+        .iter_rows()
+    )
     timelines: dict[str, list[tuple[int, str]]] = defaultdict(list)
     for user_id, ts, item_id in views_future.iter_rows():
         timelines[user_id].append((int(ts), str(item_id)))
@@ -304,7 +328,7 @@ def _build_item(history: pl.DataFrame, future: pl.DataFrame, params: dict):
                         "request_id": rid,
                         "item_id": item,
                         "label": 1,
-                        "is_novel": True,
+                        "is_novel": (user_id, item) not in seen_pairs,
                     }
                 )
     requests = (
@@ -413,6 +437,33 @@ def prepare_windows(cfg, root: Path) -> dict:
                 "full_judgments": full_judgment_count,
             }
         )
+        # Диагностика в debug относится к сохранённым запросам. Индекс и
+        # глобальные счётчики истории остаются рассчитанными на всей H.
+        selected_users = requests.select("user_id").unique()
+        if params["task"] == "personal":
+            hist_users = (
+                history.join(selected_users, on="user_id", how="semi")
+                .group_by("user_id").agg(pl.col("item_id").n_unique().alias("n"))
+            )
+            short = hist_users.filter(pl.col("n") <= 2).height
+            n_goal = judgments["request_id"].n_unique()
+            n_new = judgments.filter(pl.col("is_novel"))["request_id"].n_unique()
+            novel = int(judgments["is_novel"].sum())
+            diagnostic["personal"].update(
+                short_users_1_or_2_items=short, users_3plus_items=requests.height - short,
+                active_users=requests.height, repeat_pairs=judgments.height - novel, novel_pairs=novel,
+                positive_pairs_by_label={str(k): int((judgments["label"] == k).sum()) for k in (1, 2, 3)},
+                users_with_targets=n_goal, users_with_novel_targets=n_new,
+                all_targets_repeat=n_goal - n_new, excluded_queries_novel_protocol=n_goal - n_new,
+            )
+        else:
+            diagnostic["item"].update(
+                requests=requests.height, requests_with_target=judgments["request_id"].n_unique(),
+                positive_pairs=judgments.height,
+                no_history_at_snapshot=requests.join(history.select("user_id"), on="user_id", how="anti").height,
+                unseen_anchors=requests.join(catalog, left_on="anchor_item_id", right_on="item_id", how="anti").height,
+                multi_target=judgments.group_by("request_id").len().filter(pl.col("len") > 1).height,
+            )
         if judgments.height:
             if params["task"] == "personal":
                 validate_judgments(

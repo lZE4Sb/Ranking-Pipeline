@@ -1001,7 +1001,7 @@ def _validate_retailrocket(root: DictConfig) -> None:
         return value
 
     history_days = positive_int("history_days")
-    positive_int("list_size")
+    positive_int("list_size", maximum=100)
     positive_int("chunk_size")
     if task == "personal":
         active_days = positive_int("active_days", maximum=history_days)
@@ -1027,7 +1027,7 @@ def _validate_retailrocket(root: DictConfig) -> None:
         ks_set.add(k)
     if not {10, 100}.issubset(ks_set):
         raise ValueError("retailrocket.metrics.ks must include 10 and 100")
-    if metrics.get("min_label") != 1:
+    if type(metrics.get("min_label")) is not int or metrics.get("min_label") != 1:
         raise ValueError("retailrocket.metrics.min_label must be 1")
 
     sources = _field(r, "retailrocket.sources")
@@ -1056,15 +1056,20 @@ def _validate_retailrocket(root: DictConfig) -> None:
         raise ValueError(
             f"retailrocket.sample.source must be {expected_sample_source!r}"
         )
-    if sample_source not in seen:
+    if sample.enabled and sample_source not in seen:
         raise ValueError("retailrocket.sample.source must be in sources")
     for key in ("random_negatives", "rank_negatives"):
         value = sample.get(key)
         if type(value) is not int or value < 0:
             raise ValueError(f"retailrocket.sample.{key} must be an int >= 0")
     sample_seed = sample.get("seed")
-    if sample_seed is not None and type(sample_seed) is not int:
-        raise TypeError("retailrocket.sample.seed must be an int")
+    if sample_seed is not None:
+        if type(sample_seed) is not int:
+            raise TypeError("retailrocket.sample.seed must be an int")
+        if not 0 <= sample_seed < 2**64:
+            raise ValueError("retailrocket.sample.seed must be an unsigned 64-bit integer")
+    from src.retailrocket.prepare import task_parameters
+    task_parameters(root)  # проверяем split и весь горизонт до чтения данных
 
 
 def load_config(path: str | Path = "config.yaml") -> DictConfig:

@@ -321,6 +321,7 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
         raise ValueError("retailrocket config differs from saved run")
     _verify_checks(metadata, root, "prepare_checksums", PREPARE_FILES)
     _verify_checks(metadata, root, "artifact_checksums", ["candidates.parquet"])
+    _verify_checks(metadata, root, "retrieve_checksums", ["candidates.parquet"])
     params = task_parameters(cfg)
     task = params["task"]
     sources = [str(s) for s in cfg.retailrocket.sources]
@@ -467,12 +468,13 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
 
 def _sample_stage(cfg, root: Path, metadata: dict) -> dict:
     t0 = time.perf_counter()
-    if metadata.get("split") != "train":
+    if cfg.retailrocket.split != "train" or metadata.get("split") != "train":
         raise ValueError("sample is allowed only for train split")
     if metadata.get("retailrocket_config") != _snapshot(cfg):
         raise ValueError("retailrocket config differs from saved run")
     _verify_checks(metadata, root, "prepare_checksums", PREPARE_FILES)
     _verify_checks(metadata, root, "artifact_checksums", ["candidates.parquet"])
+    _verify_checks(metadata, root, "retrieve_checksums", ["candidates.parquet"])
     params = task_parameters(cfg)
     task = params["task"]
     sample_cfg = cfg.retailrocket.sample
@@ -483,7 +485,12 @@ def _sample_stage(cfg, root: Path, metadata: dict) -> dict:
         raise ValueError("sample.source must be in retailrocket.sources")
     requests = pl.read_parquet(root / "requests.parquet").select(REQUEST_COLUMNS)
     judgments = pl.read_parquet(root / "judgments.parquet")
-    candidates = pl.read_parquet(root / "candidates.parquet")
+    candidates = (
+        pl.scan_parquet(root / "candidates.parquet")
+        .filter(pl.col("source") == source)
+        .select([REQUEST_ID, ITEM_ID, "source", "final_rank", "source_score", "origin", "backfilled"])
+        .collect()
+    )
     pairs, stats, diagnostics = build_training_pairs(
         requests,
         judgments,
@@ -493,7 +500,7 @@ def _sample_stage(cfg, root: Path, metadata: dict) -> dict:
         source=source,
         random_negatives=int(sample_cfg.random_negatives),
         rank_negatives=int(sample_cfg.rank_negatives),
-        seed=int(sample_cfg.get("seed", cfg.general.seed)),
+        seed=int(cfg.general.seed if sample_cfg.get("seed") is None else sample_cfg.seed),
         chunk_size=int(cfg.retailrocket.chunk_size),
     )
     pairs.write_parquet(root / "training_pairs.parquet")
@@ -591,6 +598,12 @@ def run_retailrocket(cfg, *, stage: str = "all", output_dir: str | Path | None =
         raise ValueError(
             "retailrocket config differs from saved run; use a new run_id for prepare/all"
         )
+    params = task_parameters(cfg)
+    for name in ("split", "task", "cutoff_ms", "cutoff_utc", "history_start_ms", "horizon_end_ms"):
+        if metadata.get(name) != params[name]:
+            raise ValueError(f"saved {name} differs from retailrocket config")
+    if metadata.get("test_used") is not False:
+        raise ValueError("source must have test_used=false")
     staging = _staging_dir(root.parent)
     try:
         shutil.copytree(root, staging, dirs_exist_ok=True)

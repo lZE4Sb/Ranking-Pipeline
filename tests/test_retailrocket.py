@@ -510,3 +510,95 @@ def test_item_pipeline_anchor_exclusion_metrics_and_config_validation(tmp_path):
         _validate_retailrocket(cfg_bad)
     # old profiles still load without retailrocket sections
     assert load_config("configs/wands_policies.yaml").policies.run_id
+
+
+@pytest.mark.parametrize("task,day,split,overrides,error", [
+    ("personal", 24, "train", {}, "validation"),
+    ("personal", 17, "train", {"target_days": 8}, "validation"),
+    ("personal", 24, "validation", {"target_days": 15}, "test"),
+    ("item", 24, "validation", {"target_hours": 320}, "test"),
+    ("item", 17, "train", {"request_hours": 147}, "validation"),
+    ("item", 10, "validation", {}, "validation"),
+    ("personal", 4, "train", {}, "train"),
+    ("personal", 3, "train", {"list_size": 101}, "list_size"),
+])
+def test_window_fails_before_io(task, day, split, overrides, error):
+    cfg = load_config(f"configs/retailrocket_{task}.yaml")
+    cfg.retailrocket.update(overrides)
+    cfg.retailrocket.cutoff_utc = f"2015-08-{day:02d}T00:00:00Z"
+    cfg.retailrocket.split = split
+    with pytest.raises(ValueError, match=error):
+        _validate_retailrocket(cfg)
+
+
+def test_horizon_end_is_exclusive(tmp_path):
+    cfg = load_config("configs/retailrocket_personal.yaml")
+    cfg.retailrocket.update(dict(split="validation", cutoff_utc="2015-08-24T00:00:00Z", target_days=14))
+    _validate_retailrocket(cfg)
+    from src.retailrocket.io import TEST_CUTOFF_UTC
+    with pytest.raises(ValueError, match="test"):
+        load_events_slice(tmp_path / "absent.csv", start_ms=T,
+                          end_ms=cutoff_ms(TEST_CUTOFF_UTC)+1, source_mode="local",
+                          pinned_sha256=None, local_identity="synthetic")
+
+
+def test_item_novelty_uses_frozen_history(tmp_path):
+    path = _write_csv(tmp_path / "events.csv", _item_events())
+    root = tmp_path / "data"
+    prepare_windows(_cfg(tmp_path, path, "item"), root)
+    goals = pl.read_parquet(root / "judgments.parquet")
+    assert goals.filter(pl.col("item_id") == "iC")["is_novel"].to_list() == [False]
+    assert goals.filter(pl.col("item_id") == "iD")["is_novel"].to_list() == [True]
+
+
+@pytest.mark.parametrize("task", ["personal", "item"])
+def test_debug_diagnostics_match_selected_cohort(tmp_path, task):
+    events = _personal_events() if task == "personal" else _item_events()
+    cfg = _cfg(tmp_path, _write_csv(tmp_path / "events.csv", events), task)
+    cfg.general.debug = True
+    meta = prepare_windows(cfg, tmp_path / "debug")
+    d = meta["diagnostics"][task]
+    n = meta["counts"]["requests"]
+    assert n < meta["counts"]["full_requests_before_debug"]
+    if task == "personal":
+        assert d["active_users"] == d["short_users_1_or_2_items"] + d["users_3plus_items"] == n
+        assert d["repeat_pairs"] + d["novel_pairs"] == meta["counts"]["judgments"]
+    else:
+        assert d["requests"] == n
+        assert d["positive_pairs"] == meta["counts"]["judgments"]
+        assert d["no_history_at_snapshot"] <= n
+
+
+def test_replay_checks_metadata_before_sampling(tmp_path):
+    path = _write_csv(tmp_path / "events.csv", _personal_events())
+    cfg = _cfg(tmp_path, path, split="validation")
+    root = run_retailrocket(cfg, stage="all")["output_dir"]
+    p = root / "metadata.json"
+    meta = json.loads(p.read_bytes())
+    meta["split"] = "train"
+    p.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="split"):
+        run_retailrocket(cfg, stage="sample")
+    assert not (root / "training_pairs.parquet").exists()
+
+
+def test_sampling_contract_and_separate_variants(tmp_path):
+    cfg = _cfg(tmp_path, _write_csv(tmp_path / "events.csv", _personal_events()))
+    cfg.retailrocket.sample.seed = None
+    cfg.retailrocket.sample.random_negatives = 100
+    root = run_retailrocket(cfg, stage="all")["output_dir"]
+    from src.retailrocket.sample import select_training_variant
+    pairs = pl.read_parquet(root / "training_pairs.parquet")
+    stats = pl.read_parquet(root / "sample_stats.parquet")
+    assert stats.filter(pl.col("n_negatives_available") !=
+                        pl.col("n_candidates") - pl.col("n_positives_found")).is_empty()
+    assert pairs.height > pairs.select("request_id", "item_id").n_unique()
+    for method in ("first_by_rank", "random_without_replacement"):
+        rows = select_training_variant(pairs, method)
+        assert rows.height == rows.select("request_id", "item_id").n_unique()
+        assert rows.filter(pl.col("label") > 0).height == stats["n_positives_found"].sum()
+        assert set(rows["negative_method"].unique()) == {"none", method}
+    with pytest.raises(ValueError, match="train"):
+        build_training_pairs(pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), task="personal",
+                             split="validation", source="recent_then_pop",
+                             random_negatives=1, rank_negatives=1, seed=42, chunk_size=3)

@@ -21,6 +21,8 @@ EVENT_TO_TYPE = {
 }
 TYPE_TO_RAW = {value: key for key, value in EVENT_TO_TYPE.items()}
 TARGET_LABEL = {"viewed": 1, "addtocart": 2, "purchased": 3}
+TRAIN_CUTOFFS_UTC = tuple(datetime(2015, 8, day, tzinfo=timezone.utc) for day in (3, 10, 17))
+VALIDATION_CUTOFF_UTC = datetime(2015, 8, 24, tzinfo=timezone.utc)
 TEST_CUTOFF_UTC = datetime(2015, 9, 7, tzinfo=timezone.utc)
 
 
@@ -77,12 +79,18 @@ def load_events_slice(
     local_identity: str | None,
 ) -> tuple[pl.DataFrame, dict]:
     """Проверить сырой CSV, взять [start_ms, end_ms) и нормализовать события."""
+    if end_ms > cutoff_ms(TEST_CUTOFF_UTC):
+        raise ValueError("requested horizon overlaps the reserved test period")
+    if start_ms >= end_ms:
+        raise ValueError("empty or inverted time window")
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"events file not found: {path}")
     actual_sha = file_sha256(path)
     if source_mode == "pinned":
         expected = pinned_sha256 or PINNED_EVENTS_SHA256
+        if expected != PINNED_EVENTS_SHA256:
+            raise ValueError("pinned_sha256 must match RetailRocket; use local for other files")
         if actual_sha != expected:
             raise ValueError(
                 f"events.csv SHA-256 mismatch: {actual_sha} != {expected}"
