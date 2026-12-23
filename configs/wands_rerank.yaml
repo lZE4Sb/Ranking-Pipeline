@@ -32,7 +32,7 @@ rerank:
   output_root: outputs/wands/rerank
   run_id: ce_rerank_01
   source_run_id: null
-  splits: [train, validation]
+  splits: [train]  # Для подтверждения использовать отдельный запуск [validation].
   sources: [bm25, dense, rrf]
   depths: [10, 20, 50]
   model: cross-encoder/ms-marco-MiniLM-L6-v2

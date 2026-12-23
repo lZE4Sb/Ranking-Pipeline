@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -193,6 +195,16 @@ def _load_judged_pool_bm25(
     return ordered.select(CANDIDATE_COLUMNS).sort([REQUEST_ID, "source_rank"])
 
 
+def _reference_hash(path: Path, meta: dict, stable: bool) -> str:
+    if not stable:
+        return _sha256_file(path)  # Совместимость с запусками формата 1.
+    # Повторный evaluate родительского запуска меняет служебные поля.
+    fields = {k: v for k, v in meta.items()
+              if k not in {"timings", "peak_memory_bytes", "evaluation"}}
+    payload = json.dumps(fields, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def load_verified_hybrid_inputs(
     hybrid_run_dir: str | Path,
     *,
@@ -202,6 +214,7 @@ def load_verified_hybrid_inputs(
     depths: list[int],
     expected_debug: bool,
     include_judgments: bool = False,
+    stable_metadata: bool = True,
 ) -> VerifiedHybridInputs:
     root = Path(hybrid_run_dir)
     if not root.is_dir():
@@ -244,6 +257,9 @@ def load_verified_hybrid_inputs(
         requests[split] = req
         query_maps[split] = dict(req.select([REQUEST_ID, "query_text"]).iter_rows())
 
+    if "train" in requests and "validation" in requests:
+        if set(query_maps["train"]) & set(query_maps["validation"]):
+            raise ValueError("hybrid train/validation requests overlap")
     lists: dict[tuple[str, str], pl.DataFrame] = {}
     for split in splits:
         request_ids = set(requests[split][REQUEST_ID].to_list())
@@ -285,7 +301,10 @@ def load_verified_hybrid_inputs(
             raise ValueError("benchmark requests differ from hybrid train requests")
         if "validation" in requests:
             vdir = benchmark_root / "validation"
-            for name in ("metadata.json", "requests.parquet", "judgments.parquet", "predictions_judged_pool.parquet"):
+            required = ["metadata.json", "requests.parquet", "predictions_judged_pool.parquet"]
+            if include_judgments:
+                required.append("judgments.parquet")
+            for name in required:
                 path = vdir / name
                 if not path.is_file():
                     raise FileNotFoundError(f"missing benchmark validation input: {path}")
@@ -298,7 +317,7 @@ def load_verified_hybrid_inputs(
                 requests["validation"]
             ):
                 raise ValueError("benchmark validation requests differ from hybrid validation")
-        checksums["benchmark/metadata.json"] = _sha256_file(bmeta_path)
+        checksums["benchmark/metadata.json"] = _reference_hash(bmeta_path, benchmark_meta, stable_metadata)
         for split in splits:
             if split == "validation":
                 checksums["benchmark/validation/metadata.json"] = _sha256_file(
@@ -361,7 +380,7 @@ def load_verified_hybrid_inputs(
                         f"BM25 judged_pool keys differ from judgments ({split})"
                     )
 
-    metadata_sha = _sha256_file(meta_path)
+    metadata_sha = _reference_hash(meta_path, metadata, stable_metadata)
     return VerifiedHybridInputs(
         hybrid_dir=root,
         metadata=metadata,

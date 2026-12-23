@@ -134,7 +134,7 @@ def _code_version() -> str | None:
         return None
 
 
-def _load_reference(cfg, *, include_judgments: bool):
+def _load_reference(cfg, metadata, *, include_judgments: bool):
     r = cfg.rerank
     return load_verified_hybrid_inputs(
         r.hybrid_run,
@@ -144,6 +144,7 @@ def _load_reference(cfg, *, include_judgments: bool):
         depths=[int(d) for d in r.depths],
         expected_debug=bool(cfg.general.debug),
         include_judgments=include_judgments,
+        stable_metadata=metadata.get("format_version") == 2,
     )
 
 
@@ -278,7 +279,7 @@ def _initial_metadata(cfg) -> dict:
     return {
         "run_id": str(r.run_id),
         "debug": bool(cfg.general.debug),
-        "format_version": 1,
+        "format_version": 2,
         "code_version": _code_version(),
         "source_run_id": (
             None if r.get("source_run_id") is None else str(r.source_run_id)
@@ -301,7 +302,7 @@ def _verify_reference_metadata(metadata: dict, ref) -> None:
 def _score_stage(cfg, root: Path, metadata: dict, *, scorer=None) -> dict:
     t0 = time.perf_counter()
     r = cfg.rerank
-    ref = _load_reference(cfg, include_judgments=False)
+    ref = _load_reference(cfg, metadata, include_judgments=False)
     rows, _unique_pairs, counts = _collect_score_pairs(ref, cfg)
     logits_map, score_info, model_obj = score_entries(
         rows,
@@ -365,10 +366,6 @@ def _score_stage(cfg, root: Path, metadata: dict, *, scorer=None) -> dict:
     latency = None
     vram_peak = None
     if model_obj is not None:
-        if str(getattr(model_obj, "device", "")).startswith("cuda"):
-            torch = getattr(model_obj, "torch", None)
-            if torch is not None:
-                torch.cuda.reset_peak_memory_stats()
         latency = _measure_latency(model_obj, ref, cfg)
         if hasattr(model_obj, "vram_peak_bytes"):
             vram_peak = model_obj.vram_peak_bytes()
@@ -499,7 +496,13 @@ def _score_lookup(scores: pl.DataFrame, split: str) -> dict[tuple[str, str], flo
     }
 
 
-def _write_table(root: Path, name: str, frame: pl.DataFrame, checksums: dict) -> None:
+def _write_table(root: Path, name: str, frame: pl.DataFrame, checksums: dict, *, scoped: bool) -> None:
+    if scoped:
+        # Присутствие оценки из другого протокола может выдать наличие разметки.
+        frame = frame.with_columns(
+            pl.when(pl.col("was_reranked")).then(pl.col("ce_logit")).otherwise(None)
+            .alias("ce_logit")
+        )
     path = root / name
     frame.write_parquet(path)
     checksums[name] = _sha256_file(path)
@@ -508,13 +511,14 @@ def _write_table(root: Path, name: str, frame: pl.DataFrame, checksums: dict) ->
 def _rerank_stage(cfg, root: Path) -> dict:
     t0 = time.perf_counter()
     metadata = _read_json(root / "metadata.json")
-    ref = _load_reference(cfg, include_judgments=False)
+    ref = _load_reference(cfg, metadata, include_judgments=False)
     _verify_reference_metadata(metadata, ref)
     scores = _load_scores(metadata, root, ref)
     r = cfg.rerank
     sources = [str(s) for s in r.sources]
     depths = sorted({int(d) for d in r.depths})
     checksums = dict(metadata.get("artifact_checksums", {}))
+    scoped = metadata.get("format_version") == 2
     for split in _splits(cfg):
         lookup = _score_lookup(scores, split)
         fc_baselines = []
@@ -544,10 +548,10 @@ def _rerank_stage(cfg, root: Path) -> dict:
         baseline_fc = pl.concat(fc_baselines, how="vertical")
         variant_fc = pl.concat(fc_variants, how="vertical")
         _write_table(
-            root, f"baseline_full_catalog_{split}.parquet", baseline_fc, checksums
+            root, f"baseline_full_catalog_{split}.parquet", baseline_fc, checksums, scoped=scoped
         )
         _write_table(
-            root, f"reranked_full_catalog_{split}.parquet", variant_fc, checksums
+            root, f"reranked_full_catalog_{split}.parquet", variant_fc, checksums, scoped=scoped
         )
         if ref.judged_pool_enabled:
             jp_source = ref.judged_pool_lists[split]
@@ -571,10 +575,10 @@ def _rerank_stage(cfg, root: Path) -> dict:
             ]
             variant_jp = pl.concat(jp_variants, how="vertical")
             _write_table(
-                root, f"baseline_judged_pool_{split}.parquet", baseline_jp, checksums
+                root, f"baseline_judged_pool_{split}.parquet", baseline_jp, checksums, scoped=scoped
             )
             _write_table(
-                root, f"reranked_judged_pool_{split}.parquet", variant_jp, checksums
+                root, f"reranked_judged_pool_{split}.parquet", variant_jp, checksums, scoped=scoped
             )
     updated = dict(metadata)
     updated["artifact_checksums"] = checksums
@@ -603,7 +607,7 @@ def _load_artifact(metadata: dict, root: Path, name: str) -> pl.DataFrame:
 def _evaluate_stage(cfg, root: Path) -> dict:
     t0 = time.perf_counter()
     metadata = _read_json(root / "metadata.json")
-    ref = _load_reference(cfg, include_judgments=True)
+    ref = _load_reference(cfg, metadata, include_judgments=True)
     _verify_reference_metadata_score_keys = metadata.get("score_input_checksums")
     if _verify_reference_metadata_score_keys is None:
         raise ValueError("metadata missing score_input_checksums")

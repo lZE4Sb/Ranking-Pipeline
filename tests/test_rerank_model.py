@@ -21,6 +21,8 @@ from src.rerank.model import (
 
 
 class FakeScorer:
+    cache_identity = "test_fixture_v1"
+
     def __init__(self, fn=None):
         self.fn = fn or (lambda q, t: float(len(t)) + 0.01 * len(q))
         self.calls = 0
@@ -45,6 +47,8 @@ class FakeScorer:
 
 
 class RaisingScorer:
+    cache_identity = "test_fixture_v1"
+
     def score_pairs(self, pairs):
         raise AssertionError("model/scorer must not be used on cache hit")
 
@@ -121,6 +125,10 @@ def test_ce_cache_hit_miss_changed_texts_and_tamper(tmp_path):
         batch_size=2,
         device="cpu",
     )
+    _, cache_desc, _, _ = ce_cache_descriptor(
+        entries, model=CE_MODEL, revision=CE_REVISION, max_length=CE_MAX_LENGTH,
+        batch_size=2, device="cpu", backend={"kind": "injected", "identity": model.cache_identity},
+    )
     keys = {base_key}
     for change in (
         dict(model="other"),
@@ -166,4 +174,67 @@ def test_ce_cache_hit_miss_changed_texts_and_tamper(tmp_path):
     meta["parquet_sha256"] = _sha256_file(cache_path)
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     with pytest.raises(ValueError, match="payload checksum mismatch"):
-        load_ce_cache(cache_dir, info1["cache_key"], base_desc, canonical)
+        load_ce_cache(cache_dir, info1["cache_key"], cache_desc, canonical)
+
+
+def test_injected_scores_cannot_supply_real_model_cache(tmp_path, monkeypatch):
+    cfg = dict(model=CE_MODEL, revision=CE_REVISION, device="cpu",
+               max_length=128, batch_size=2, cache_dir=tmp_path)
+    entries = [dict(split="train", request_id="q", item_id="i", query_text="chair",
+                    title="blue chair", phase="full_catalog")]
+    score_entries(entries, scorer=FakeScorer(), **cfg)
+
+    def never_load(**kwargs):
+        raise RuntimeError("cold real model")
+
+    monkeypatch.setattr("src.rerank.model.load_cross_encoder", never_load)
+    with pytest.raises(RuntimeError, match="cold real model"):
+        score_entries(entries, **cfg)
+
+
+def test_local_tokenizer_affects_cache_identity(tmp_path, monkeypatch):
+    from src.rerank import model
+
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(b"fixture")
+    monkeypatch.setattr(model, "CE_WEIGHTS_SHA256", _sha256_file(path))
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text("first", encoding="utf-8")
+    first = model._backend_identity(None, str(tmp_path))
+    tokenizer.write_text("second", encoding="utf-8")
+    assert model._backend_identity(None, str(tmp_path)) != first
+    path.write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="weights"):
+        model._backend_identity(None, str(tmp_path))
+
+
+def test_cuda_timing_waits_for_forward():
+    from types import SimpleNamespace
+    from src.rerank.model import FrozenCrossEncoder
+    from contextlib import nullcontext
+
+    events = []
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(synchronize=lambda: events.append("sync")),
+        inference_mode=nullcontext,
+    )
+    class Logits:
+        shape = (1, 1)
+        def __getitem__(self, _):
+            events.append("read")
+            return SimpleNamespace(detach=lambda: self)
+        def cpu(self):
+            return SimpleNamespace(numpy=lambda: np.array([3.0]))
+
+    def forward(**kwargs):
+        events.append("forward")
+        return SimpleNamespace(logits=Logits())
+
+    encoder = FrozenCrossEncoder(
+        tokenizer=lambda *a, **k: {}, model=forward, torch=torch, device="cuda",
+        max_length=128, batch_size=2, model_name=CE_MODEL, revision=CE_REVISION,
+        local_model=None, tokenization={}, environment={}, model_info={},
+    )
+    encoder.score_pairs([("q", "title")])
+    i = events.index("forward")
+    assert events[i - 1:i + 3] == ["sync", "forward", "sync", "read"]

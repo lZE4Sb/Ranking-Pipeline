@@ -28,6 +28,8 @@ from src.retrieval.fusion import FUSED_COLUMNS, fuse_rrf, rrf_top
 
 
 class FakeScorer:
+    cache_identity = "test_fixture_v1"
+
     def __init__(self, fn=None):
         self.fn = fn or (lambda q, t: float(len(t)) + 0.01 * len(q))
         self.calls = 0
@@ -74,6 +76,8 @@ class FakeScorer:
 
 
 class RaisingScorer:
+    cache_identity = "test_fixture_v1"
+
     def __init__(self):
         self.calls = 0
         self.device = "cpu"
@@ -727,3 +731,38 @@ def test_rerank_config_profile_and_validation():
     bad.rerank.model = "other"
     with pytest.raises(ValueError, match="model"):
         _validate_rerank(bad)
+
+
+def test_rerank_metadata_timing_changes_and_scoped_logits(tmp_path):
+    hybrid, benchmark = _make_synthetic_08(tmp_path)
+    cfg = _make_rerank_cfg(tmp_path, hybrid, benchmark)
+    cfg.rerank.depths = [1, 2]
+    info = run_rerank(cfg, stage="score", scorer=FakeScorer())
+    root = info["output_dir"]
+    for parent in (hybrid, benchmark):
+        path = parent / "metadata.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["timings"] = {"evaluate_sec": 12.5}
+        _write_json(path, data)
+    run_rerank(cfg, stage="rerank")
+    for protocol in ("full_catalog", "judged_pool"):
+        rows = pl.read_parquet(root / f"reranked_{protocol}_train.parquet")
+        assert rows["ce_logit"].is_not_null().to_list() == rows["was_reranked"].to_list()
+        base = pl.read_parquet(root / f"baseline_{protocol}_train.parquet")
+        assert base["ce_logit"].null_count() == base.height
+    path = hybrid / "metadata.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["run_id"] = "changed"
+    _write_json(path, data)
+    with pytest.raises(ValueError, match="metadata changed"):
+        run_rerank(cfg, stage="rerank")
+
+
+def test_labels_needed_only_for_evaluate(tmp_path):
+    hybrid, benchmark = _make_synthetic_08(tmp_path)
+    cfg = _make_rerank_cfg(tmp_path, hybrid, benchmark)
+    (benchmark / "validation" / "judgments.parquet").unlink()
+    run_rerank(cfg, stage="score", scorer=FakeScorer())
+    run_rerank(cfg, stage="rerank")
+    with pytest.raises(FileNotFoundError, match="judgments"):
+        run_rerank(cfg, stage="evaluate")

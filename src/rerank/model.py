@@ -26,7 +26,7 @@ CE_WEIGHTS_SHA256 = (
     "821d1aa69520101d6e0737f78a042ae25b19e5cb9160701909d10434f4aeb0ae"
 )
 CE_MAX_LENGTH = 128
-CE_CACHE_VERSION = "ce_cache_v1"
+CE_CACHE_VERSION = "ce_cache_v2"
 CE_ENTRY_FIELDS = ["split", "request_id", "item_id", "query_text", "title", "phase"]
 CE_SCORE_COLUMNS = [
     "split",
@@ -94,6 +94,28 @@ def _canonical_entries(entries) -> list[dict]:
     return [by_key[key] for key in sorted(by_key)]
 
 
+def _backend_identity(scorer, local_model: str | None) -> dict:
+    if scorer is not None:
+        # Кеш подставного скорера не должен использоваться штатной моделью.
+        identity = getattr(scorer, "cache_identity", None)
+        if not isinstance(identity, str) or not identity.strip():
+            raise ValueError("An injected scorer must declare a stable cache_identity")
+        return {"kind": "injected", "identity": identity}
+    if not local_model:
+        return {"kind": "hub"}
+    path = Path(local_model)
+    weights = path / "model.safetensors"
+    if not weights.is_file():
+        raise FileNotFoundError(f"local_model weights not found: {weights}")
+    if _sha256_file(weights) != CE_WEIGHTS_SHA256:
+        raise ValueError("local_model weights SHA-256 mismatch")
+    files = {
+        f.name: _sha256_file(f) for f in sorted(path.iterdir())
+        if f.is_file() and f.suffix in {".json", ".txt", ".model"}
+    }
+    return {"kind": "local", "weights": CE_WEIGHTS_SHA256, "files": files}
+
+
 def ce_cache_descriptor(
     entries,
     *,
@@ -103,6 +125,7 @@ def ce_cache_descriptor(
     batch_size: int,
     device: str,
     precision: str = "fp32",
+    backend: dict | None = None,
 ) -> tuple[str, dict, list[dict], str]:
     canonical = _canonical_entries(entries)
     workload = [
@@ -120,6 +143,7 @@ def ce_cache_descriptor(
         json.dumps(workload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     descriptor = {
+        "backend": backend if backend is not None else {"kind": "hub"},
         "cache_version": CE_CACHE_VERSION,
         "model": str(model),
         "revision": str(revision),
@@ -346,10 +370,14 @@ class FrozenCrossEncoder:
             )
             if device != "cpu":
                 enc = {k: v.to(device) for k, v in enc.items()}
+            if cuda:
+                torch.cuda.synchronize()
             tokenize_sec += time.perf_counter() - t0
             t0 = time.perf_counter()
             with torch.inference_mode():
                 out = self.model(**enc).logits
+            if cuda:
+                torch.cuda.synchronize()
             inference_sec += time.perf_counter() - t0
             if tuple(out.shape) != (len(batch), 1):
                 raise ValueError(f"Invalid CE logits shape {tuple(out.shape)}")
@@ -390,6 +418,8 @@ def load_cross_encoder(
 
     if device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError("CUDA requested but torch.cuda.is_available() is false")
+    if device.startswith("cuda"):
+        torch.cuda.reset_peak_memory_stats()
     if local_model:
         local_path = Path(local_model)
         if not local_path.is_dir():
@@ -507,6 +537,7 @@ def score_entries(
         batch_size=batch_size,
         device=device,
         precision=precision,
+        backend=_backend_identity(scorer, local_model),
     )
     cached = load_ce_cache(cache_dir, key, descriptor, canonical)
     if cached is not None:
