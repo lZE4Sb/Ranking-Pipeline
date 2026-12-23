@@ -520,6 +520,143 @@ def _validate_benchmark(root: DictConfig) -> None:
         )
 
 
+def _validate_hybrid(root: DictConfig) -> None:
+    if "hybrid" not in root:
+        return
+    for other in ("model", "search", "feature_experiment", "benchmark"):
+        if other in root:
+            raise ValueError(
+                "hybrid profile cannot be combined with model/search/"
+                "feature_experiment/benchmark"
+            )
+    if "retrieval" not in root:
+        raise ValueError("hybrid requires a retrieval section")
+    h = _section(root, "hybrid")
+    output_root = _field(h, "hybrid.output_root")
+    if type(output_root) is not str or not output_root.strip():
+        raise TypeError("hybrid.output_root must be a non-empty str")
+    run_id = _field(h, "hybrid.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
+    ):
+        raise ValueError("hybrid.run_id must be a safe single path component")
+    input_limit = _field(h, "hybrid.input_rank_limit")
+    if type(input_limit) is not int or input_limit <= 0:
+        raise ValueError(
+            f"hybrid.input_rank_limit must be a positive int, got {input_limit!r}"
+        )
+    rrf_top_k = _field(h, "hybrid.rrf_top_k")
+    if type(rrf_top_k) is not int or rrf_top_k <= 0:
+        raise ValueError(f"hybrid.rrf_top_k must be a positive int, got {rrf_top_k!r}")
+    if rrf_top_k > 2 * input_limit:
+        raise ValueError("hybrid.rrf_top_k cannot exceed 2 * input_rank_limit")
+    diag_limit = _field(h, "hybrid.diagnostic_rank_limit")
+    if type(diag_limit) is not int or diag_limit <= 0:
+        raise ValueError(
+            f"hybrid.diagnostic_rank_limit must be a positive int, got {diag_limit!r}"
+        )
+    if diag_limit > input_limit:
+        raise ValueError(
+            "hybrid.diagnostic_rank_limit must be <= hybrid.input_rank_limit"
+        )
+    constant = _field(h, "hybrid.rrf_constant")
+    if not _is_number(constant) or not math.isfinite(constant) or constant <= 0:
+        raise ValueError(
+            f"hybrid.rrf_constant must be finite and > 0, got {constant!r}"
+        )
+    retrieval_k = root["retrieval"].get("k")
+    if retrieval_k != input_limit:
+        raise ValueError(
+            "retrieval.k must equal hybrid.input_rank_limit "
+            f"({retrieval_k!r} != {input_limit!r})"
+        )
+    benchmark_dir = _field(h, "hybrid.benchmark_dir")
+    if benchmark_dir is not None and (
+        type(benchmark_dir) is not str or not benchmark_dir.strip()
+    ):
+        raise TypeError("hybrid.benchmark_dir must be a non-empty str or null")
+    source_run_id = h.get("source_run_id")
+    if source_run_id is not None and (
+        type(source_run_id) is not str
+        or not source_run_id
+        or source_run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", source_run_id)
+    ):
+        raise ValueError("hybrid.source_run_id must be a safe path component or null")
+
+    d = _section(root, "dense")
+    mode = _field(d, "dense.mode")
+    if mode not in ("generate", "import"):
+        raise ValueError(f"dense.mode must be 'generate' or 'import', got {mode!r}")
+    for name in ("model", "revision", "cache_dir", "model_cache_dir"):
+        value = _field(d, f"dense.{name}")
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"dense.{name} must be a non-empty str")
+    dim = _field(d, "dense.dim")
+    if type(dim) is not int or dim <= 0:
+        raise ValueError(f"dense.dim must be a positive int, got {dim!r}")
+    batch_size = _field(d, "dense.batch_size")
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError(f"dense.batch_size must be a positive int, got {batch_size!r}")
+    max_length = _field(d, "dense.max_length")
+    if type(max_length) is not int or max_length <= 0:
+        raise ValueError(
+            f"dense.max_length must be a positive int, got {max_length!r}"
+        )
+    precision = _field(d, "dense.precision")
+    if precision != "fp32":
+        raise ValueError(f"dense.precision must be 'fp32', got {precision!r}")
+    device = _field(d, "dense.device")
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"dense.device must be 'cpu' or 'cuda', got {device!r}")
+    query_prefix = _field(d, "dense.query_prefix")
+    if type(query_prefix) is not str:
+        raise TypeError("dense.query_prefix must be a string")
+    if mode == "generate":
+        from src.retrieval.embeddings import (
+            BGE_DIM,
+            BGE_MODEL,
+            BGE_QUERY_PREFIX,
+            BGE_REVISION,
+        )
+
+        if str(d.model) != BGE_MODEL:
+            raise ValueError(f"dense.model must be {BGE_MODEL!r}")
+        if str(d.revision) != BGE_REVISION:
+            raise ValueError(f"dense.revision must be {BGE_REVISION!r}")
+        if int(d.dim) != BGE_DIM:
+            raise ValueError(f"dense.dim must be {BGE_DIM}")
+        if str(d.query_prefix) != BGE_QUERY_PREFIX:
+            raise ValueError("dense.query_prefix must match the fixed BGE prefix")
+    else:
+        for name in ("query_vectors_path", "item_vectors_path"):
+            value = _field(d, f"dense.{name}")
+            if type(value) is not str or not value.strip():
+                raise TypeError(
+                    f"dense.{name} must be a non-empty str for import mode"
+                )
+
+    metrics = _section(root, "metrics")
+    protocols = _field(metrics, "metrics.protocols")
+    if not isinstance(protocols, DictConfig):
+        raise TypeError("metrics.protocols must be a mapping")
+    if "judged_pool" in protocols:
+        raise ValueError("hybrid must not compare judged_pool on truncated lists")
+    full = protocols.get("full_catalog")
+    if not full:
+        raise ValueError("hybrid requires metrics.protocols.full_catalog")
+    if set(full) != {"recall", "mrr", "judged"}:
+        raise ValueError(
+            "hybrid metrics.protocols.full_catalog must be [recall, mrr, judged]"
+        )
+    ks = {int(k) for k in metrics.ks}
+    if not {10, 100}.issubset(ks):
+        raise ValueError("hybrid metrics.ks must include 10 and 100")
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -534,6 +671,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         _validate_model(cfg)
     _validate_feature_experiment(cfg)
     _validate_benchmark(cfg)
+    _validate_hybrid(cfg)
     return cfg
 
 
@@ -1183,7 +1321,7 @@ def parse_args(argv=None):
     parser.add_argument("--debug", action="store_true")
     parser.add_argument(
         "--stage",
-        choices=["retrieve", "rank", "evaluate", "all"],
+        choices=["generate", "retrieve", "fusion", "rank", "evaluate", "all"],
         default="all",
     )
     return parser.parse_args(argv)
@@ -1240,6 +1378,56 @@ def main(argv=None) -> None:
                     f"  {row['protocol']} | {row['method']} | "
                     f"{row['metric']}@{row['k']} | value={value} | "
                     f"n_scored={row['n_scored']}/{row['n_total']}"
+                )
+        return
+
+    if "hybrid" in cfg:
+        from src.hybrid import run_hybrid
+
+        if not isinstance(args.stage, str) or args.stage not in (
+            "generate",
+            "retrieve",
+            "fusion",
+            "evaluate",
+            "all",
+        ):
+            raise ValueError(
+                "hybrid supports --stage generate/retrieve/fusion/evaluate/all"
+            )
+        prepared = (
+            prepare_dataset(cfg) if args.stage in ("generate", "all") else None
+        )
+        hybrid_info = run_hybrid(cfg, prepared, stage=args.stage)
+        print(f"hybrid stage={args.stage} output={hybrid_info['output_dir']}")
+        meta = hybrid_info["metadata"]
+        timings = meta.get("timings", {})
+        for key in (
+            "inputs_sec",
+            "generate_sec",
+            "bm25_build_index_sec",
+            "dense_build_index_sec",
+            "bm25_retrieve_sec",
+            "dense_retrieve_sec",
+            "fusion_sec",
+            "evaluate_sec",
+        ):
+            if key in timings and timings[key] is not None:
+                print(f"  {key}={timings[key]:.3f}")
+        if hybrid_info.get("train_records"):
+            print("train full_catalog:")
+            for row in hybrid_info["train_records"]:
+                value = "null" if row["value"] is None else f"{row['value']:.8f}"
+                print(
+                    f"  {row['method']} | {row['metric']}@{row['k']} | "
+                    f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
+                )
+        if hybrid_info.get("validation_records"):
+            print("validation (previously used slice):")
+            for row in hybrid_info["validation_records"]:
+                value = "null" if row["value"] is None else f"{row['value']:.8f}"
+                print(
+                    f"  {row['method']} | {row['metric']}@{row['k']} | "
+                    f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
                 )
         return
 

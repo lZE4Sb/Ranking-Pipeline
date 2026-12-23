@@ -269,6 +269,71 @@ scores = rank_new_pairs(cfg, keys)  # без label
 # rank_custom_candidates(cfg, candidates, requests, catalog, run_id="custom-1")
 ```
 
+## Гибридный поиск (08): dense BGE + FAISS и RRF
+
+Зависимости разделены: точный поиск по готовым векторам требует только
+`faiss-cpu==1.16.1`, генерация — `torch==2.16.0` (CPU) и
+`sentence-transformers==6.3.0`; для профиля hybrid установите оба набора
+(extras `dense`, `embeddings`, `hybrid` в `pyproject.toml`):
+
+```powershell
+python -m pip install faiss-cpu==1.16.1 torch==2.16.0 sentence-transformers==6.3.0
+python -m pip check
+```
+
+`configs/wands_hybrid.yaml` фиксирует BGE `BAAI/bge-small-en-v1.5` с ревизией
+`5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, размерность 384, префикс запроса
+`Represent this sentence for searching relevant passages: `, батч 32, FP32,
+усечение 512; кодируются только `query_text` (с префиксом один раз) и `title`
+каталога, без меток и без test. Кеш векторов разделён по роли, модели, ревизии,
+ID, текстам и параметрам (`data/wands/hybrid/cache`); модель кешируется в
+`data/wands/hf_cache`. Режим `dense.mode: import` читает готовые Parquet
+`request_id/vector` и `item_id/vector` (L2-нормировка и проверки выполняются
+пайплайном) и не требует Torch или сети.
+
+Перед первым запуском проверьте `hybrid.benchmark_dir`: это каталог train-запуска
+07b для точной сверки BM25 на train (для 07b формата 2 подойдёт
+`outputs/wands/benchmark/full/benchmark_a_checked_01`); допустимо `null`, тогда
+сверка пропускается. Для нового опыта с изменёнными входами выберите новый
+`hybrid.run_id`; занятый каталог не заменяется. `hybrid.source_run_id` можно
+указать для ссылки на исходный запуск.
+
+Стадии и повторная оценка без модели, FAISS, индекса и сети:
+
+```powershell
+python -m main --config configs/wands_hybrid.yaml                 # all
+python -m main --config configs/wands_hybrid.yaml --stage generate
+python -m main --config configs/wands_hybrid.yaml --stage retrieve
+python -m main --config configs/wands_hybrid.yaml --stage fusion
+python -m main --config configs/wands_hybrid.yaml --stage evaluate
+```
+
+Выходы: `outputs/wands/hybrid/{full,debug}/{run_id}/` — `requests_{train,validation}.parquet`,
+`catalog_texts.parquet`, `judgments_{train,validation}.parquet`, `metadata.json`
+(конфиг, версии, split_id, хеши входов, происхождение векторов, контрольные
+суммы, тайминги, пиковая RAM), `config.yaml`, независимые выдачи
+`bm25_*.parquet` и `dense_*.parquet`, объединения `rrf_union_*.parquet` с
+исходными рангами/баллами обоих источников и полным RRF-рангом, top-100
+`rrf_*.parquet`, диагностический `rrf_50_50_*.parquet` (50+50 входных пар на
+train), `train_summary.json`, `train_table.parquet`, `train_per_request.parquet`,
+`train_bootstrap.json` и `validation/` с явной пометкой `previously_used: true`
+(`test_used: false`). Сравнение идёт только по `full_catalog` (Recall/MRR по
+известным Exact, Judged@10/@100; `judged_pool` на обрезанных выдачах не
+считается), paired bootstrap — 10 000 повторов, seed 42. `evaluate` проверяет
+контрольные суммы входов и выдач до публикации; повторный `fusion`/`evaluate`
+не меняет сохранённые списки.
+
+Независимая сверка против BM25 из 07b и эталонного RRF:
+
+```powershell
+python verify_08.py outputs/wands/benchmark/full/benchmark_a_checked_01 `
+  --dense outputs/wands/hybrid/full/bge_bm25_rrf_01/dense_train.parquet `
+  --rrf outputs/wands/hybrid/full/bge_bm25_rrf_01/rrf_train.parquet
+```
+
+Старые профили 01–07b не импортируют faiss/torch/sentence-transformers и не
+меняют профиль поиска по умолчанию (BM25); test остаётся закрытым.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

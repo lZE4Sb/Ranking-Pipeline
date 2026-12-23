@@ -1,0 +1,50 @@
+general:
+  seed: 42
+  debug: false
+data:
+  adapter: wands
+  task: search
+  raw_dir: data/wands/raw
+  processed_dir: data/wands/processed
+  source_mode: pinned
+  labels: {Irrelevant: 0, Partial: 1, Exact: 2}
+  split:
+    train_fraction: 0.6
+    validation_fraction: 0.2
+    test_fraction: 0.2
+    debug_fraction: 0.1
+retrieval:
+  name: bm25
+  method: lucene
+  k1: 1.5
+  b: 0.75
+  k: 100
+metrics:
+  ks: [10, 100]
+  min_label: 2
+  names: [recall, mrr, judged]
+  protocols:
+    full_catalog: [recall, mrr, judged]
+dense:
+  mode: generate
+  model: BAAI/bge-small-en-v1.5
+  revision: 5c38ec7c405ec4b44b94cc5a9bb96e735b38267a
+  dim: 384
+  query_prefix: "Represent this sentence for searching relevant passages: "
+  batch_size: 32
+  max_length: 512
+  precision: fp32
+  device: cpu
+  cache_dir: data/wands/hybrid/cache
+  model_cache_dir: data/wands/hf_cache
+  query_vectors_path: null
+  item_vectors_path: null
+hybrid:
+  output_root: outputs/wands/hybrid
+  run_id: bge_bm25_rrf_01
+  input_rank_limit: 100
+  rrf_constant: 60.0
+  rrf_top_k: 100
+  diagnostic_rank_limit: 50
+  benchmark_dir: outputs/wands/benchmark/full/benchmark_a_checked_01
+  source_run_id: null
