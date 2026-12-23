@@ -1,0 +1,113 @@
+general:
+  seed: 42
+  debug: false
+compare:
+  output_root: outputs/compare
+  run_id: benchmark_bc_train_v1
+  bootstrap_n: 10000
+  bootstrap_seed: 42
+  chains:
+    - name: rr_recent_then_pop
+      task: personal
+      benchmark: B
+      reader: personal
+      run_dir: outputs/personal/full/p12_als_train_v2
+      source: recent_then_pop
+      protocol: main
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+    - name: rr_hybrid
+      task: personal
+      benchmark: B
+      reader: personal
+      run_dir: outputs/personal/full/p12_als_train_v2
+      source: hybrid
+      protocol: main
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+    - name: rr_hybrid_ranked
+      task: personal
+      benchmark: B
+      reader: personal
+      run_dir: outputs/personal/full/p12_als_train_v2
+      source: hybrid_ranked
+      protocol: main
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+    - name: rr_novel_only_pop
+      task: personal
+      benchmark: diagnostic
+      reader: personal
+      run_dir: outputs/personal/full/p12_als_train_v2
+      source: novel_only_pop
+      protocol: novel
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+    - name: rr_novel_als
+      task: personal
+      benchmark: diagnostic
+      reader: personal
+      run_dir: outputs/personal/full/p12_als_train_v2
+      source: novel_als
+      protocol: novel
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+    - name: wands_bm25
+      task: search
+      benchmark: B
+      reader: wands_hybrid
+      run_dir: outputs/wands/hybrid/full/bge_bm25_rrf_checked_01
+      method: bm25
+      protocol: full_catalog
+      dates: ["train"]
+    - name: wands_dense
+      task: search
+      benchmark: B
+      reader: wands_hybrid
+      run_dir: outputs/wands/hybrid/full/bge_bm25_rrf_checked_01
+      method: dense
+      protocol: full_catalog
+      dates: ["train"]
+    - name: wands_dense_ce20
+      task: search
+      benchmark: B
+      reader: wands_rerank
+      run_dir: outputs/wands/rerank/full/ce_train_checked_01
+      hybrid_run_dir: outputs/wands/hybrid/full/bge_bm25_rrf_checked_01
+      source: dense
+      depth: 20
+      model: cross-encoder/ms-marco-MiniLM-L6-v2
+      revision: "233902d25c440f23af6f7d6e94d2946bac0bee0a"
+      protocol: full_catalog
+      dates: ["train"]
+  pairs:
+    - name: recent_to_hybrid
+      benchmark: C
+      left: rr_recent_then_pop
+      right: rr_hybrid
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+      protocol: main
+      fixed_candidates: false
+    - name: hybrid_to_ranked
+      benchmark: C
+      left: rr_hybrid
+      right: rr_hybrid_ranked
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+      protocol: main
+      fixed_candidates: true
+    - name: novel_pop_to_als
+      benchmark: diagnostic
+      left: rr_novel_only_pop
+      right: rr_novel_als
+      dates: ["2015-08-03", "2015-08-10", "2015-08-17"]
+      protocol: novel
+      fixed_candidates: false
+    - name: wands_bm25_to_dense
+      benchmark: C
+      left: wands_bm25
+      right: wands_dense
+      dates: ["train"]
+      protocol: full_catalog
+      fixed_candidates: false
+    - name: wands_dense_to_ce20
+      benchmark: C
+      left: wands_dense
+      right: wands_dense_ce20
+      dates: ["train"]
+      protocol: full_catalog
+      fixed_candidates: true

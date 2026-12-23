@@ -631,6 +631,36 @@ seed, затем укажите их в slice_dir. Для personal_v1 нужен
 В sources.hybrid поля groups_nonconstant и positive_pairs описывают текущую
 дату. Поле ranker.training_stats.fit_groups описывает предыдущие окна.
 
+## Сравнение готовых цепочек (13a, benchmark B/C)
+
+`configs/benchmark_bc.yaml` задаёт именованные цепочки и пары для train-частей
+RetailRocket personal (`recent_then_pop`, `hybrid`, `hybrid_ranked`, отдельный
+диагностический протокол `novel_only_pop`/`novel_als`) и WANDS (`BM25`, `BGE
+dense`, `dense + CE20` из сохранённых запусков 08–09). Запуск только читает
+сохранённые артефакты, не импортирует тяжёлые модели (CatBoost/implicit/torch/
+transformers/faiss), не обращается к сети и не меняет входные каталоги:
+
+```powershell
+python -m main --config configs/benchmark_bc.yaml --stage compare
+```
+
+Результат публикуется только после успешной проверки входов в
+`outputs/compare/{run_id}/`: `summary.csv` (одна строка на цепочку, задачу,
+дату и протокол), `comparisons.json` (парные изменения, W/T/L, описательные
+95%-интервалы, bootstrap 10000/seed 42, разбивка подгрупп и объяснение
+появившихся/потерянных позитивов и первого попадания), компактный
+`per_request.parquet`, `manifest.json` (хеши, версии, коды, тайминги, память,
+ограничения) и `report.md`. Для personal требуется формат 2 с актуальным блоком
+`evaluation`; для WANDS проверяются frame-checksums, стабильные хеши metadata,
+ссылки 08↔09 и stale-отчёты. Пустой запрос не отбрасывается inner join; разные
+denominator, потерянные ID, дубликаты, чужой бюджет, подмена файла и изменение
+состава фиксированного списка (даже при совпадающем Recall@100) отклоняются до
+публикации. Для ручного варианта контракт `parent_run_id` + `changed_table` +
+`table_sha256` + `change_reason` проверяется по фактическому файлу; повторное
+использование неизменных стадий оставлено для 13b. Стоимость общих стадий
+personal и CE-скоринга не приписывается отдельным цепочкам и явно помечена как
+«нет отдельного измерения».
+
 
 ## Конфиг (`config.yaml`)
 

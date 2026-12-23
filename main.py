@@ -33,7 +33,6 @@ from src.data import (
     validate_dataset,
 )
 from src.env import seed_everything
-from src.experiments import run_feature_experiment
 from src.features import (
     FEATURE_COLUMNS,
     FEATURE_SCHEMA_VERSION,
@@ -41,13 +40,6 @@ from src.features import (
     build_features,
 )
 from src.metrics import METRICS, PROTOCOL_METRICS, evaluate_protocol
-from src.ranking import (
-    fit_catboost_ranker,
-    predict_ranker,
-    prepare_training_set,
-    save_ranker_run,
-)
-from src.search import run_search
 
 VALID_TASKS = {"search", "provided", "personal", "item"}
 
@@ -1188,11 +1180,22 @@ def _validate_personal(root: DictConfig) -> None:
             raise ValueError("personal.model.random_seed must be an int")
 
 
+def _validate_compare(root: DictConfig) -> None:
+    if "compare" not in root:
+        return
+    from src.compare.pipeline import validate_compare_config
+
+    validate_compare_config(OmegaConf.to_container(root, resolve=True))
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
     if not isinstance(cfg, DictConfig):
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
+    if "compare" in cfg:
+        _validate_compare(cfg)
+        return cfg
     if "retailrocket" in cfg:
         _validate_retailrocket(cfg)
         return cfg
@@ -1662,6 +1665,11 @@ def _build_comparison_table(full_results: dict, requests: pl.DataFrame, k: int) 
 
 
 def run_ranker_experiment(cfg: DictConfig, prepared: PreparedDataset) -> dict:
+    from src.ranking import (
+        fit_catboost_ranker,
+        predict_ranker,
+        prepare_training_set,
+    )
     """Обучить CatBoostRanker на train и сравнить методы на validation."""
     _check_prepared_consistency(cfg, prepared)
     if prepared.adapter != "wands":
@@ -1873,6 +1881,7 @@ def parse_args(argv=None):
             "evaluate",
             "als",
             "features",
+            "compare",
             "all",
         ],
         default="all",
@@ -1894,6 +1903,19 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "compare" in cfg:
+        from src.compare.pipeline import run_compare
+
+        if args.stage != "compare":
+            raise ValueError("compare profile supports only --stage compare")
+        info = run_compare(cfg, stage=args.stage)
+        print(
+            f"compare stage={args.stage} output={info['output_dir']} "
+            f"rows={info['rows']} comparisons={info['comparisons']} "
+            f"test_used={info['manifest'].get('test_used')}"
+        )
+        return
 
     if "personal" in cfg:
         from src.personal.pipeline import PERSONAL_STAGES, run_personal
@@ -2108,6 +2130,8 @@ def main(argv=None) -> None:
         return
 
     if "feature_experiment" in cfg:
+        from src.experiments import run_feature_experiment
+
         if args.stage == "rank":
             exp_info = run_feature_experiment(cfg, None, stage="rank")
         elif args.stage == "all":
@@ -2142,6 +2166,8 @@ def main(argv=None) -> None:
         return
 
     if "search" in cfg:
+        from src.search import run_search
+
         if args.stage == "rank":
             search_info = run_search(cfg, None, stage="rank")
         else:
@@ -2247,6 +2273,8 @@ def main(argv=None) -> None:
             if prepared.debug
             else Path("outputs/wands/ranker/full")
         )
+        from src.ranking import save_ranker_run
+
         save_ranker_run(experiment, cfg, run_dir)
         print(f"ranker artifacts saved: {run_dir}")
     else:
