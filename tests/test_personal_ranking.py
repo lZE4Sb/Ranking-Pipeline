@@ -48,10 +48,10 @@ def _model_cfg():
     )
 
 
-def _two_train_slices(tmp_path: Path):
+def _two_train_slices(tmp_path: Path, day=10):
     from datetime import datetime, timezone
 
-    t2 = cutoff_ms(datetime(2015, 8, 4, tzinfo=timezone.utc))
+    t2 = cutoff_ms(datetime(2015, 8, day, tzinfo=timezone.utc))
     events = list(_personal_events()) + [
         ("u2", "iNew", "view", t2 + 3_600_000),
         ("u2", "iNew2", "addtocart", t2 + 7_200_000),
@@ -61,7 +61,7 @@ def _two_train_slices(tmp_path: Path):
     slices = []
     for rid, iso in (
         ("rr_03", "2015-08-03T00:00:00Z"),
-        ("rr_04", "2015-08-04T00:00:00Z"),
+        (f"rr_{day:02d}", f"2015-08-{day:02d}T00:00:00Z"),
     ):
         cfg = _rr_cfg(tmp_path, raw, "personal", run_id=rid, cutoff_utc=iso)
         cfg.retailrocket.target_days = 7
@@ -171,7 +171,7 @@ def test_personal_ranker_pipeline_set_ties_replay_and_no_judgments(tmp_path):
         },
     )
     info = run_personal(cfg, stage="all")
-    root = info["output_dir"] / "2015-08-04_train"
+    root = info["output_dir"] / "2015-08-10_train"
     summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
     assert "hybrid_ranked" in summary["sources"]
     assert summary["ranker"]["training_stats"]["fit_groups"] > 0
@@ -351,3 +351,112 @@ def test_personal_apply_tie_break_equal_scores_and_shuffle(tmp_path, monkeypatch
     assert ranked.select(["request_id", "item_id", "final_rank"]).equals(
         ranked2.select(["request_id", "item_id", "final_rank"])
     )
+
+
+def test_personal_training_horizon_must_end_before_prediction(tmp_path):
+    slices = _two_train_slices(tmp_path, day=4)
+    cfg = _pcfg(tmp_path, slices, model=_model_cfg())
+    with pytest.raises(ValueError, match="training horizon"):
+        run_personal(cfg, stage="all")
+
+
+def test_personal_checks_training_and_evaluation_judgments(tmp_path):
+    slices = _two_train_slices(tmp_path)
+    cfg = _pcfg(tmp_path, slices, model=_model_cfg())
+    for stage in ("prepare", "als", "retrieve", "features"):
+        run_personal(cfg, stage=stage)
+    first, second = [Path(s["slice_dir"]) / "judgments.parquet" for s in slices]
+    original = first.read_bytes()
+    pl.read_parquet(first).head(0).write_parquet(first)
+    with pytest.raises(ValueError, match="judgments.parquet checksum mismatch"):
+        run_personal(cfg, stage="rank")
+    first.write_bytes(original)
+    # Цели прогнозируемого среза для fit и apply не нужны.
+    second.rename(second.with_suffix(".bak"))
+    run_personal(cfg, stage="rank")
+    run_personal(cfg, stage="apply")
+    pl.read_parquet(first).head(0).write_parquet(second)
+    with pytest.raises(ValueError, match="judgments.parquet checksum mismatch"):
+        run_personal(cfg, stage="evaluate")
+
+
+def test_personal_group_and_catalog_diagnostics(tmp_path):
+    entry = dict(slice_dir=str(_slice(tmp_path)), split="train",
+                 cutoff_utc="2015-08-03T00:00:00Z")
+    cfg = _pcfg(tmp_path, [entry])
+    root = run_personal(cfg, stage="all")["output_dir"] / "2015-08-03_train"
+    summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+    main = summary["sources"]["hybrid"]
+    groups = summary["subgroups"]["hybrid"]
+    short, long = groups["history_1_2"], groups["history_3plus"]
+    for field in ("n_targets", "n_unreachable", "n_hit100", "n_scored"):
+        assert short[field] + long[field] == main[field]
+    assert short["n_unreachable"] < short["n_targets"]
+    assert main["groups_nonconstant"] == 2
+    assert main["positive_pairs"] == 2
+
+
+def test_personal_debug_requires_matching_inputs(tmp_path):
+    entry = dict(slice_dir=str(_slice(tmp_path)), split="train",
+                 cutoff_utc="2015-08-03T00:00:00Z")
+    cfg = _pcfg(tmp_path, [entry])
+    cfg.general.debug = True
+    with pytest.raises(ValueError, match="debug"):
+        run_personal(cfg, stage="prepare")
+
+
+@pytest.mark.parametrize("tag", [".", "..", ".candidate_parts", "config.yaml"])
+def test_personal_rejects_reserved_tag(tmp_path, tag):
+    entry = dict(slice_dir=str(tmp_path), split="train", tag=tag,
+                 cutoff_utc="2015-08-03T00:00:00Z")
+    with pytest.raises(ValueError, match="tag"):
+        _pcfg(tmp_path, [entry])
+
+
+def test_personal_preserves_saved_model_and_checksums(tmp_path):
+    cfg = _pcfg(tmp_path, _two_train_slices(tmp_path))
+    for stage in ("prepare", "als", "retrieve", "evaluate"):
+        run_personal(cfg, stage=stage)
+    cfg.personal.model = _model_cfg()
+    for stage in ("features", "rank", "apply", "evaluate"):
+        run_personal(cfg, stage=stage)
+    cfg.personal.model.depth += 1
+    with pytest.raises(ValueError, match="personal.model"):
+        run_personal(cfg, stage="apply")
+    cfg.personal.model.depth -= 1
+    path = Path(cfg.personal.output_root) / "full" / cfg.personal.run_id
+    feature_file = path / "2015-08-03_train" / "features.parquet"
+    feature_file.write_bytes(feature_file.read_bytes() + b"x")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        run_personal(cfg, stage="evaluate")
+
+
+def test_personal_ranking_requires_unseen_rank_source(tmp_path):
+    entry = dict(slice_dir=str(tmp_path), split="train",
+                 cutoff_utc="2015-08-03T00:00:00Z")
+    with pytest.raises(ValueError, match="novel_als"):
+        _pcfg(tmp_path, [entry], sources=["hybrid", "recent_then_pop"], model=_model_cfg())
+
+
+def test_personal_evaluate_rejects_replaced_judgments(tmp_path):
+    path = _slice(tmp_path)
+    entry = dict(slice_dir=str(path), split="train", cutoff_utc="2015-08-03T00:00:00Z")
+    cfg = _pcfg(tmp_path, [entry])
+    root = run_personal(cfg, stage="all")["output_dir"]
+    old = (root / "metadata.json").read_bytes()
+    labels = path / "judgments.parquet"
+    pl.read_parquet(labels).head(0).write_parquet(labels)
+    with pytest.raises(ValueError, match="judgments.parquet checksum mismatch"):
+        run_personal(cfg, stage="evaluate")
+    assert old == (root / "metadata.json").read_bytes()
+
+
+def test_personal_evaluate_does_not_accept_modified_factors(tmp_path):
+    entry = dict(slice_dir=str(_slice(tmp_path)), split="train",
+                 cutoff_utc="2015-08-03T00:00:00Z")
+    cfg = _pcfg(tmp_path, [entry])
+    root = run_personal(cfg, stage="all")["output_dir"]
+    factor = root / "2015-08-03_train" / "als" / "item_factors.npy"
+    np.save(factor, np.load(factor) + 1)
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        run_personal(cfg, stage="evaluate")

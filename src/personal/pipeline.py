@@ -25,7 +25,7 @@ from src.hybrid import (
 )
 from src.retailrocket.evaluation import add_goal_diagnostics, evaluate_source
 from src.retailrocket.io import DAY_MS, EVENT_TO_TYPE, cutoff_ms, parse_cutoff
-from src.retailrocket.prepare import REQUEST_COLUMNS
+from src.retailrocket.prepare import REQUEST_COLUMNS, task_parameters
 from src.retailrocket.sources import (
     CANDIDATE_COLUMNS as RR_CANDIDATE_COLUMNS,
     build_index,
@@ -210,23 +210,70 @@ def _validate_slice(entry: dict, cfg) -> dict:
     expected_start = int(entry["cutoff_ms"]) - int(cfg.personal.history_days) * DAY_MS
     if int(meta["history_start_ms"]) != expected_start:
         raise ValueError(f"{entry['tag']}: slice history window differs from config")
+    # Сверяем границы с исходным конфигом этапа 11, включая конец горизонта.
+    saved = meta.get("retailrocket_config", {})
+    if saved.get("debug") != cfg.general.debug or meta.get("debug") != cfg.general.debug:
+        raise ValueError("slice debug mode differs from personal run")
+    if cfg.general.debug and saved.get("seed") != cfg.general.seed:
+        raise ValueError("slice debug seed differs from personal run")
+    params = task_parameters(OmegaConf.create({
+        "general": {"debug": saved["debug"], "seed": saved["seed"]},
+        "retailrocket": saved["retailrocket"],
+    }))
+    for field in ("task", "split", "cutoff_ms", "history_start_ms", "horizon_end_ms"):
+        if params[field] != meta.get(field):
+            raise ValueError(f"{entry['tag']}: inconsistent slice {field}")
+    expected = meta["prepare_checksums"].get("judgments.parquet")
+    if not expected:
+        raise ValueError("missing judgments.parquet checksum")
+    info["judgments_sha256"] = expected  # только из metadata, файл пока не читаем
     return info
 
 
-def _prepare_stage(cfg, root: Path, metadata: dict) -> dict:
-    t0 = time.perf_counter()
-    entries = _slice_entries(cfg)
+def _slice_manifest(cfg) -> dict:
     slices_meta = {}
-    for entry in entries:
+    for entry in _slice_entries(cfg):
         info = _validate_slice(entry, cfg)
+        meta = info["metadata"]
         slices_meta[entry["tag"]] = {
             **entry,
             "slice_run_id": info["slice_run_id"],
             "checksums": info["checksums"],
-            "events_sha256": info["metadata"].get("data_identity", {}).get("sha256"),
-            "users_28d": info["metadata"].get("diagnostics", {}).get("users_28d"),
-            "catalog": info["metadata"].get("diagnostics", {}).get("catalog"),
+            "judgments_sha256": info["judgments_sha256"],
+            "horizon_end_ms": meta["horizon_end_ms"],
+            "events_sha256": meta["data_identity"]["sha256"],
+            "users_28d": meta.get("diagnostics", {}).get("users_28d"),
+            "catalog": meta.get("diagnostics", {}).get("catalog"),
         }
+    if len({e["events_sha256"] for e in slices_meta.values()}) != 1:
+        raise ValueError("personal slices use different events files")
+    if "model" in cfg.personal:
+        for entry in slices_meta.values():
+            _prior_train(slices_meta, entry)
+    return slices_meta
+
+
+def _prior_train(slices, target):
+    prior = []
+    for tag, entry in slices.items():
+        if entry["split"] != "train" or entry["cutoff_ms"] >= target["cutoff_ms"]:
+            continue
+        if entry["horizon_end_ms"] > target["cutoff_ms"]:
+            raise ValueError(f"{tag}: training horizon overlaps {target['tag']}")
+        prior.append((tag, entry))
+    return prior
+
+
+def _read_judgments(entry):
+    path = Path(entry["slice_dir"]) / "judgments.parquet"
+    if _sha256_file(path) != entry["judgments_sha256"]:
+        raise ValueError(f"{entry['tag']}: judgments.parquet checksum mismatch")
+    return pl.read_parquet(path)
+
+
+def _prepare_stage(cfg, root: Path, metadata: dict) -> dict:
+    t0 = time.perf_counter()
+    slices_meta = _slice_manifest(cfg)
     metadata = dict(metadata)
     metadata["slices"] = slices_meta
     metadata["history_days"] = int(cfg.personal.history_days)
@@ -699,6 +746,8 @@ def _retrieve_stage(cfg, root: Path, metadata: dict) -> dict:
                 continue
             frames = []
             scores = score_batch(model, chunk["user_id"].to_list())
+            if not np.isfinite(scores).all():
+                raise ValueError("non-finite ALS scores")
             if control_sources:
                 controls = generate_chunk(
                     chunk, index, sources=control_sources, list_size=list_size
@@ -860,7 +909,7 @@ def _subset_metrics(
     ids: list[str],
     candidates: pl.DataFrame,
     goals: pl.DataFrame,
-    catalog_size: int,
+    catalog_ids: set[str],
     *,
     task: str,
     source: str,
@@ -871,11 +920,12 @@ def _subset_metrics(
     chunk_size: int,
 ) -> dict:
     cand = candidates.filter(pl.col(REQUEST_ID).is_in(ids)) if ids else candidates.head(0)
+    goals = goals.filter(pl.col(REQUEST_ID).is_in(ids))
     metrics, _ = evaluate_source(
         ids,
         cand,
         goals,
-        catalog_size,
+        len(catalog_ids),
         task=task,
         source=source,
         protocol=protocol,
@@ -884,7 +934,7 @@ def _subset_metrics(
         list_size=list_size,
         chunk_size=chunk_size,
     )
-    add_goal_diagnostics(metrics, candidates=cand, goals=goals, catalog_ids=set())
+    add_goal_diagnostics(metrics, candidates=cand, goals=goals, catalog_ids=catalog_ids)
     return metrics
 
 
@@ -972,12 +1022,7 @@ def _rank_stage(cfg, root: Path, metadata: dict) -> dict:
     model_cfg = cfg.personal.model
     for tag, entry in metadata["slices"].items():
         target_ms = int(entry["cutoff_ms"])
-        train_entries = [
-            (train_tag, train_entry)
-            for train_tag, train_entry in metadata["slices"].items()
-            if train_entry["split"] == "train"
-            and int(train_entry["cutoff_ms"]) < target_ms
-        ]
+        train_entries = _prior_train(metadata["slices"], entry)
         if not train_entries:
             rank_meta[tag] = {"skipped": "no prior train windows"}
             continue
@@ -998,9 +1043,7 @@ def _rank_stage(cfg, root: Path, metadata: dict) -> dict:
                 .select([REQUEST_ID, ITEM_ID])
                 .collect()
             )
-            judgments = pl.read_parquet(
-                Path(train_entry["slice_dir"]) / "judgments.parquet"
-            )
+            judgments = _read_judgments(train_entry)
             labels, raw_labels, label_diag = build_binary_labels(keys, judgments)
             stats = labels.group_by(REQUEST_ID).agg(
                 pl.col("label").sum().alias("valid"),
@@ -1030,6 +1073,8 @@ def _rank_stage(cfg, root: Path, metadata: dict) -> dict:
             combined_features.append(features)
             combined_labels.append(labels)
             input_checksums[train_tag] = {
+                "judgments_sha256": train_entry["judgments_sha256"],
+                "horizon_end_ms": train_entry["horizon_end_ms"],
                 "features_sha256": expected,
                 "candidates_sha256": feat_meta.get("candidates_sha256"),
                 "als_metadata_sha256": feat_meta.get("als_metadata_sha256"),
@@ -1135,8 +1180,7 @@ def _apply_stage(cfg, root: Path, metadata: dict) -> dict:
             continue
         ranker_dir = root / tag / "ranker"
         if not (ranker_dir / "metadata.json").is_file():
-            apply_meta[tag] = {"skipped": "no ranker artifact"}
-            continue
+            raise ValueError(f"{tag}: missing ranker artifact")
         if _sha256_file(ranker_dir / "metadata.json") != rank_info.get("metadata_sha256"):
             raise ValueError(f"{tag}: ranker metadata checksum mismatch")
         feat_meta = metadata.get("features", {}).get(tag, {})
@@ -1153,6 +1197,8 @@ def _apply_stage(cfg, root: Path, metadata: dict) -> dict:
             .filter(pl.col("source") == "hybrid")
             .collect()
         )
+        if _sha256_file(ranker_dir / "model.cbm") != rank_info["model_sha256"]:
+            raise ValueError(f"{tag}: ranker model checksum mismatch")
         loaded = load_ranker_run(ranker_dir)
         ranked, diag = apply_ranker_to_hybrid(loaded, features, hybrid)
         if ranked.height:
@@ -1203,45 +1249,22 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
         slice_dir = Path(entry["slice_dir"])
         requests = pl.read_parquet(slice_dir / "requests.parquet").select([REQUEST_ID])
         ids = sorted(requests[REQUEST_ID].to_list())
-        judgments = pl.read_parquet(slice_dir / "judgments.parquet")
+        judgments = _read_judgments(entry)
         catalog = pl.read_parquet(slice_dir / "catalog.parquet")
         history = pl.read_parquet(slice_dir / "history_events.parquet")
         catalog_size = int(catalog.height)
         catalog_ids = set(catalog[ITEM_ID].to_list())
-        candidates = pl.read_parquet(root / tag / "candidates.parquet")
+        # Для оценки достаточно четырёх столбцов одного источника за раз.
+        candidates = pl.scan_parquet(root / tag / "candidates.parquet")
         eval_sources = list(sources)
         ranked_path = root / tag / "ranked_candidates.parquet"
         if ranked_path.is_file():
             apply_info = metadata.get("apply", {}).get(tag, {})
             if not apply_info.get("sha256") or _sha256_file(ranked_path) != apply_info["sha256"]:
                 raise ValueError(f"{tag}: ranked_candidates.parquet checksum mismatch")
-            ranked = pl.read_parquet(ranked_path)
-            candidates = pl.concat(
-                [candidates, ranked.select(PERSONAL_CANDIDATE_COLUMNS)], how="vertical"
-            )
             eval_sources.append("hybrid_ranked")
-        if candidates.height:
-            if set(candidates[REQUEST_ID].to_list()) - set(ids):
-                raise ValueError(f"{tag}: unknown request ids in candidates")
-            if not candidates[ITEM_ID].is_in(list(catalog_ids)).all():
-                raise ValueError(f"{tag}: candidate outside catalog")
-            if candidates.select([REQUEST_ID, "source", ITEM_ID]).n_unique() != candidates.height:
-                raise ValueError(f"{tag}: duplicate candidates")
-            grouped = candidates.group_by([REQUEST_ID, "source"]).agg(
-                pl.len().alias("n"),
-                pl.col("final_rank").min().alias("lo"),
-                pl.col("final_rank").max().alias("hi"),
-                pl.col("final_rank").n_unique().alias("ur"),
-                pl.col(ITEM_ID).n_unique().alias("ui"),
-            )
-            if grouped.filter(
-                (pl.col("n") > list_size)
-                | (pl.col("lo") != 1)
-                | (pl.col("hi") != pl.col("n"))
-                | (pl.col("ur") != pl.col("n"))
-                | (pl.col("ui") != pl.col("n"))
-            ).height:
-                raise ValueError(f"{tag}: invalid candidate ranks/budget")
+        elif metadata.get("apply", {}).get(tag, {}).get("sha256"):
+            raise ValueError(f"{tag}: missing ranked candidates")
         # Подгруппы по длине истории 1-2 и 3+ уникальных товара.
         user_counts = (
             history.select(["user_id", "item_id"]).unique().group_by("user_id").len()
@@ -1258,9 +1281,46 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
         )
         source_metrics = {}
         per_frames = []
+        subgroups = {}
+        cols = [REQUEST_ID, ITEM_ID, "final_rank", "backfilled"]
         for source in eval_sources:
             protocol = _source_protocol(source)
-            cand = candidates.filter(pl.col("source") == source)
+            if source == "hybrid_ranked":
+                cand = pl.read_parquet(ranked_path, columns=cols)
+                keys = [REQUEST_ID, ITEM_ID]
+                original = (
+                    candidates.filter(pl.col("source") == "hybrid")
+                    .select(keys).collect()
+                )
+                if original.height != cand.height or original.join(
+                    cand.select(keys), on=keys, how="anti"
+                ).height:
+                    raise ValueError(f"{tag}: ranker changed hybrid candidates")
+                del original
+            else:
+                cand = candidates.filter(pl.col("source") == source).select(cols).collect()
+            if cand.height:
+                if cand.null_count().to_numpy().sum():
+                    raise ValueError(f"{tag}: null candidate fields")
+                if not cand[ITEM_ID].is_in(list(catalog_ids)).all():
+                    raise ValueError(f"{tag}: candidate outside catalog")
+                grouped = cand.group_by(REQUEST_ID).agg(
+                    pl.len().alias("n"),
+                    pl.col("final_rank").min().alias("lo"),
+                    pl.col("final_rank").max().alias("hi"),
+                    pl.col("final_rank").n_unique().alias("ur"),
+                    pl.col(ITEM_ID).n_unique().alias("ui"),
+                )
+                if not grouped[REQUEST_ID].is_in(ids).all():
+                    raise ValueError(f"{tag}: unknown request ids in candidates")
+                if grouped.filter(
+                    (pl.col("n") > list_size)
+                    | (pl.col("lo") != 1)
+                    | (pl.col("hi") != pl.col("n"))
+                    | (pl.col("ur") != pl.col("n"))
+                    | (pl.col("ui") != pl.col("n"))
+                ).height:
+                    raise ValueError(f"{tag}: invalid candidate ranks/budget")
             if protocol == "novel":
                 goals = judgments.filter(pl.col("is_novel")).select(
                     [REQUEST_ID, ITEM_ID, "label"]
@@ -1284,23 +1344,19 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
                 metrics, candidates=cand, goals=goals, catalog_ids=catalog_ids
             )
             metrics["protocol"] = protocol
+            if source == "hybrid":
+                hits = (
+                    cand.select([REQUEST_ID, ITEM_ID])
+                    .join(goals.select([REQUEST_ID, ITEM_ID]), on=[REQUEST_ID, ITEM_ID], how="semi")
+                    .group_by(REQUEST_ID).len().rename({"len": "positives"})
+                )
+                sizes = cand.group_by(REQUEST_ID).len()
+                mixed = hits.join(sizes, on=REQUEST_ID).filter(pl.col("positives") < pl.col("len"))
+                metrics["groups_nonconstant"] = mixed.height
+                metrics["positive_pairs"] = int(hits["positives"].sum())
             source_metrics[source] = metrics
             per_frames.append(per_request)
-        per_request_all = (
-            pl.concat(per_frames, how="vertical")
-            if per_frames
-            else pl.DataFrame()
-        )
-        # Подгрупповые метрики по сохранённым выдачам.
-        subgroups = {}
-        for source in eval_sources:
-            protocol = _source_protocol(source)
-            base_goals = (
-                judgments.filter(pl.col("is_novel")).select([REQUEST_ID, ITEM_ID, "label"])
-                if protocol == "novel"
-                else judgments.select([REQUEST_ID, ITEM_ID, "label"])
-            )
-            scored_ids = sorted(base_goals[REQUEST_ID].unique().to_list())
+            scored_ids = sorted(goals[REQUEST_ID].unique().to_list())
             for name, subset in (
                 ("history_1_2", [r for r in scored_ids if r in short_ids]),
                 ("history_3plus", [r for r in scored_ids if r not in short_ids]),
@@ -1308,9 +1364,9 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
                 if subset:
                     subgroups.setdefault(source, {})[name] = _subset_metrics(
                         subset,
-                        candidates.filter(pl.col("source") == source),
-                        base_goals,
-                        catalog_size,
+                        cand,
+                        goals,
+                        catalog_ids,
                         task="personal",
                         source=source,
                         protocol=protocol,
@@ -1321,11 +1377,11 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
                     )
             if source not in NOVEL_SOURCES:
                 for name, goal_subset in (
-                    ("novel_targets", base_goals.join(
+                    ("novel_targets", goals.join(
                         judgments.filter(pl.col("is_novel")).select([REQUEST_ID, ITEM_ID]),
                         on=[REQUEST_ID, ITEM_ID], how="semi"
                     )),
-                    ("repeat_targets", base_goals.join(
+                    ("repeat_targets", goals.join(
                         judgments.filter(~pl.col("is_novel")).select([REQUEST_ID, ITEM_ID]),
                         on=[REQUEST_ID, ITEM_ID], how="semi"
                     )),
@@ -1334,9 +1390,9 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
                     if sub_ids:
                         subgroups.setdefault(source, {})[name] = _subset_metrics(
                             sub_ids,
-                            candidates.filter(pl.col("source") == source),
+                            cand,
                             goal_subset,
-                            catalog_size,
+                            catalog_ids,
                             task="personal",
                             source=source,
                             protocol="main",
@@ -1345,6 +1401,12 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
                             list_size=list_size,
                             chunk_size=chunk_size,
                         )
+            del cand
+        per_request_all = (
+            pl.concat(per_frames, how="vertical")
+            if per_frames
+            else pl.DataFrame()
+        )
         comparisons = {}
         if "hybrid" in source_metrics and "recent_then_pop" in source_metrics:
             comparisons["hybrid_vs_recent_then_pop"] = _paired_from_per_request(
@@ -1416,9 +1478,9 @@ def _evaluate_stage(cfg, root: Path, metadata: dict) -> dict:
 
 
 def _update_stage_artifact_checksums(metadata: dict, root: Path) -> dict:
-    checks = dict(metadata.get("artifact_checksums", {}))
+    checks = {}
     for path in root.rglob("*"):
-        if not path.is_file() or path.name == "metadata.json":
+        if not path.is_file() or path == root / "metadata.json":
             continue
         rel = path.relative_to(root).as_posix()
         checks[rel] = _sha256_file(path)
@@ -1448,7 +1510,9 @@ def run_personal(cfg, *, stage: str = "all", output_dir: str | Path | None = Non
             metadata = {
                 "run_id": str(cfg.personal.run_id),
                 "debug": debug,
-                "format_version": 1,
+                "format_version": 2,
+                "model_config": OmegaConf.to_container(cfg.personal.model, resolve=True)
+                if "model" in cfg.personal else None,
                 "code_version": _code_version(),
                 "personal_config": _policy_snapshot(cfg),
                 "test_used": False,
@@ -1490,9 +1554,32 @@ def run_personal(cfg, *, stage: str = "all", output_dir: str | Path | None = Non
         raise ValueError("personal config differs from saved run; use a new run_id")
     if metadata.get("test_used") is not False:
         raise ValueError("personal run must have test_used=false")
+    if metadata.get("format_version") != 2:
+        raise ValueError("unverified legacy personal run, use a new run_id")
+    manifest = _slice_manifest(cfg)
+    if metadata.get("slices") != manifest:
+        raise ValueError("personal slice manifest changed")
+    metadata["slices"] = manifest  # восстановить хронологию даже после сортировки JSON
+    current_model = (
+        OmegaConf.to_container(cfg.personal.model, resolve=True)
+        if "model" in cfg.personal else None
+    )
+    if metadata["model_config"] is not None and current_model != metadata["model_config"]:
+        raise ValueError("personal.model differs from saved run")
+    if not metadata.get("artifact_checksums"):
+        raise ValueError("missing artifact checksums")
+    _verify_checks(metadata, root, "artifact_checksums")
+    published = {"als": "als", "retrieve": "retrieval", "rank": "rank"}
+    if stage in published and published[stage] in metadata:
+        raise ValueError(f"{stage} already published, use a new run_id")
+    if stage == "apply" and "rank" not in metadata:
+        raise ValueError("apply requires rank")
     staging = _staging_dir(root.parent)
     try:
         shutil.copytree(root, staging, dirs_exist_ok=True)
+        if current_model is not None and metadata["model_config"] is None:
+            metadata["model_config"] = current_model
+            OmegaConf.save(cfg, staging / "config.yaml")
         t0 = time.perf_counter()
         if stage == "als":
             updated = _als_stage(cfg, staging, metadata)
@@ -1503,6 +1590,10 @@ def run_personal(cfg, *, stage: str = "all", output_dir: str | Path | None = Non
                 raise ValueError("personal.model is required for features/rank/apply")
             if stage == "features":
                 updated = _features_stage(cfg, staging, metadata)
+                if "rank" in metadata:
+                    for tag, prior in metadata["features"].items():
+                        if updated["features"][tag]["features_sha256"] != prior["features_sha256"]:
+                            raise ValueError("features changed after rank, use a new run_id")
             elif stage == "rank":
                 updated = _rank_stage(cfg, staging, metadata)
             else:
@@ -1511,6 +1602,8 @@ def run_personal(cfg, *, stage: str = "all", output_dir: str | Path | None = Non
             updated = _evaluate_stage(cfg, staging, metadata)
         else:
             raise ValueError(f"unsupported incremental stage {stage!r}")
+        if stage != "evaluate":
+            updated.pop("evaluation", None)  # прежний отчёт до следующего evaluate устарел
         updated["timings"][f"{stage}_stage_sec"] = time.perf_counter() - t0
         _update_peak(updated)
         updated = _update_stage_artifact_checksums(updated, staging)

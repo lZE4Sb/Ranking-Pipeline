@@ -148,9 +148,16 @@ def test_personal_controls_match_stage11_and_chunk_invariance(tmp_path):
     info2 = run_personal(cfg2, stage="all")
     root2 = info2["output_dir"] / "2015-08-03_train"
     cand2 = pl.read_parquet(root2 / "candidates.parquet")
-    assert personal_cand.sort(["request_id", "source", "final_rank"]).equals(
-        cand2.sort(["request_id", "source", "final_rank"])
-    )
+    # GEMV и GEMM могут различаться на несколько единиц младшего разряда.
+    order = ["request_id", "source", "final_rank"]
+    floats = ["source_score", "origin_score", "als_dot"]
+    left, right = personal_cand.sort(order), cand2.sort(order)
+    assert left.drop(floats).equals(right.drop(floats))
+    for name in floats:
+        np.testing.assert_allclose(
+            left[name].to_numpy(), right[name].to_numpy(),
+            rtol=0, atol=2e-7, equal_nan=False,
+        )
     s2 = json.loads((root2 / "summary.json").read_text())
     for source in summary["sources"]:
         assert abs(

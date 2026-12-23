@@ -1131,13 +1131,18 @@ def _validate_personal(root: DictConfig) -> None:
         tag = item.get("tag")
         if tag is None:
             tag = f"{str(cutoff)[:10]}_{split}"
-        if type(tag) is not str or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+        if (
+            type(tag) is not str
+            or not re.fullmatch(r"[A-Za-z0-9._-]+", tag)
+            or tag.endswith(".")
+            or tag.casefold() in {".candidate_parts", "metadata.json", "config.yaml"}
+        ):
             raise ValueError("personal.slices.tag must be a safe path component")
-        if tag in tags:
+        if tag.casefold() in tags:
             raise ValueError(f"duplicate personal slice tag {tag!r}")
         if (split, parsed) in cutoffs:
             raise ValueError("duplicate personal slice split/cutoff")
-        tags.add(tag)
+        tags.add(tag.casefold())
         cutoffs.add((split, parsed))
     als = _field(p, "personal.als")
     if not isinstance(als, DictConfig):
@@ -1163,6 +1168,8 @@ def _validate_personal(root: DictConfig) -> None:
     if metrics.get("min_label") != 1:
         raise ValueError("personal.metrics.min_label must be 1")
     if "model" in p:
+        if "novel_als" not in seen:
+            raise ValueError("personal_v1 needs novel_als for als_unseen_rank0")
         model = p.model
         if not isinstance(model, DictConfig):
             raise TypeError("personal.model must be a mapping")
