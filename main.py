@@ -659,6 +659,135 @@ def _validate_hybrid(root: DictConfig) -> None:
         raise ValueError("hybrid metrics.ks must include 10 and 100")
 
 
+def _validate_rerank(root: DictConfig) -> None:
+    if "rerank" not in root:
+        return
+    for other in ("model", "search", "feature_experiment", "benchmark", "hybrid"):
+        if other in root:
+            raise ValueError(
+                "rerank profile cannot be combined with model/search/"
+                "feature_experiment/benchmark/hybrid"
+            )
+    if "retrieval" not in root:
+        raise ValueError("rerank profile requires retrieval/metrics context")
+    from src.rerank.model import (
+        CE_MAX_LENGTH,
+        CE_MODEL,
+        CE_REVISION,
+    )
+
+    r = _section(root, "rerank")
+    for name in ("output_root", "hybrid_run"):
+        value = _field(r, f"rerank.{name}")
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"rerank.{name} must be a non-empty str")
+    benchmark_run = _field(r, "rerank.judged_pool_benchmark_run")
+    if benchmark_run is not None and (
+        type(benchmark_run) is not str or not benchmark_run.strip()
+    ):
+        raise TypeError(
+            "rerank.judged_pool_benchmark_run must be a non-empty str or null"
+        )
+    run_id = _field(r, "rerank.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
+    ):
+        raise ValueError("rerank.run_id must be a safe single path component")
+    source_run_id = r.get("source_run_id")
+    if source_run_id is not None and (
+        type(source_run_id) is not str
+        or not source_run_id
+        or source_run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", source_run_id)
+    ):
+        raise ValueError("rerank.source_run_id must be a safe path component or null")
+    sources = _field(r, "rerank.sources")
+    if not isinstance(sources, ListConfig) or len(sources) == 0:
+        raise ValueError("rerank.sources must be a non-empty list")
+    seen_sources: set[str] = set()
+    for source in sources:
+        if source not in ("bm25", "dense", "rrf"):
+            raise ValueError(
+                f"rerank.sources contains unsupported source {source!r}"
+            )
+        if source in seen_sources:
+            raise ValueError(f"rerank.sources has duplicate {source!r}")
+        seen_sources.add(source)
+    depths = _field(r, "rerank.depths")
+    if not isinstance(depths, ListConfig) or len(depths) == 0:
+        raise ValueError("rerank.depths must be a non-empty list")
+    seen_depths: set[int] = set()
+    for depth in depths:
+        if type(depth) is not int or depth <= 0:
+            raise ValueError(f"rerank.depths entries must be positive ints, got {depth!r}")
+        if depth in seen_depths:
+            raise ValueError(f"rerank.depths has duplicate {depth}")
+        seen_depths.add(depth)
+    splits = r.get("splits", ["train", "validation"])
+    if not isinstance(splits, ListConfig) or len(splits) == 0:
+        raise ValueError("rerank.splits must be a non-empty list")
+    seen_splits: set[str] = set()
+    for split in splits:
+        if split not in ("train", "validation"):
+            raise ValueError("rerank.splits may contain only train/validation")
+        if split in seen_splits:
+            raise ValueError(f"rerank.splits has duplicate {split!r}")
+        seen_splits.add(split)
+
+    model_name = _field(r, "rerank.model")
+    if model_name != CE_MODEL:
+        raise ValueError(f"rerank.model must be {CE_MODEL!r}")
+    revision = _field(r, "rerank.revision")
+    if revision != CE_REVISION:
+        raise ValueError(f"rerank.revision must be {CE_REVISION!r}")
+    device = _field(r, "rerank.device")
+    if device not in ("cpu", "cuda"):
+        raise ValueError(f"rerank.device must be 'cpu' or 'cuda', got {device!r}")
+    max_length = _field(r, "rerank.max_length")
+    if type(max_length) is not int or max_length != CE_MAX_LENGTH:
+        raise ValueError(f"rerank.max_length must be {CE_MAX_LENGTH}")
+    batch_size = _field(r, "rerank.batch_size")
+    if type(batch_size) is not int or batch_size <= 0:
+        raise ValueError(f"rerank.batch_size must be a positive int, got {batch_size!r}")
+    precision = _field(r, "rerank.precision")
+    if precision != "fp32":
+        raise ValueError(f"rerank.precision must be 'fp32', got {precision!r}")
+    cache_dir = _field(r, "rerank.cache_dir")
+    if type(cache_dir) is not str or not cache_dir.strip():
+        raise TypeError("rerank.cache_dir must be a non-empty str")
+    model_cache_dir = r.get("model_cache_dir")
+    if model_cache_dir is not None and (
+        type(model_cache_dir) is not str or not model_cache_dir.strip()
+    ):
+        raise TypeError("rerank.model_cache_dir must be a non-empty str or null")
+    local_model = r.get("local_model")
+    if local_model is not None and (
+        type(local_model) is not str or not local_model.strip()
+    ):
+        raise TypeError("rerank.local_model must be a non-empty str or null")
+
+    metrics = _section(root, "metrics")
+    if int(metrics.min_label) != 2 or root.data.labels.get("Exact") != 2:
+        raise ValueError("rerank requires metrics.min_label=2 and Exact=2")
+    protocols = _field(metrics, "metrics.protocols")
+    if not isinstance(protocols, DictConfig):
+        raise TypeError("metrics.protocols must be a mapping")
+    full = protocols.get("full_catalog")
+    if not full or set(full) != {"recall", "mrr", "judged"}:
+        raise ValueError(
+            "rerank metrics.protocols.full_catalog must be [recall, mrr, judged]"
+        )
+    judged = protocols.get("judged_pool")
+    if not judged or list(judged) != ["ndcg"]:
+        raise ValueError("rerank metrics.protocols.judged_pool must be [ndcg]")
+    ks = {int(k) for k in metrics.ks}
+    if not {10, 100}.issubset(ks):
+        raise ValueError("rerank metrics.ks must include 10 and 100")
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -674,6 +803,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     _validate_feature_experiment(cfg)
     _validate_benchmark(cfg)
     _validate_hybrid(cfg)
+    _validate_rerank(cfg)
     return cfg
 
 
@@ -1323,7 +1453,16 @@ def parse_args(argv=None):
     parser.add_argument("--debug", action="store_true")
     parser.add_argument(
         "--stage",
-        choices=["generate", "retrieve", "fusion", "rank", "evaluate", "all"],
+        choices=[
+            "generate",
+            "retrieve",
+            "fusion",
+            "score",
+            "rank",
+            "rerank",
+            "evaluate",
+            "all",
+        ],
         default="all",
     )
     return parser.parse_args(argv)
@@ -1431,6 +1570,40 @@ def main(argv=None) -> None:
                     f"  {row['method']} | {row['metric']}@{row['k']} | "
                     f"value={value} | n_scored={row['n_scored']}/{row['n_total']}"
                 )
+        return
+
+    if "rerank" in cfg:
+        from src.rerank.pipeline import run_rerank
+
+        if args.stage not in ("score", "rerank", "evaluate", "all"):
+            raise ValueError(
+                "rerank supports --stage score/rerank/evaluate/all"
+            )
+        rerank_info = run_rerank(cfg, stage=args.stage)
+        print(f"rerank stage={args.stage} output={rerank_info['output_dir']}")
+        meta = rerank_info["metadata"]
+        timings = meta.get("timings", {})
+        for key in (
+            "score_sec",
+            "rerank_sec",
+            "evaluate_sec",
+            "all_total_sec",
+        ):
+            if key in timings and timings[key] is not None:
+                print(f"  {key}={timings[key]:.3f}")
+        for title, key in (
+            ("full_catalog", "full_catalog_records"),
+            ("judged_pool", "judged_pool_records"),
+        ):
+            if rerank_info.get(key):
+                print(f"{title}:")
+                for row in rerank_info[key]:
+                    value = "null" if row["value"] is None else f"{row['value']:.8f}"
+                    print(
+                        f"  {row['split']} | {row['method']} | "
+                        f"{row['metric']}@{row['k']} | value={value} | "
+                        f"n_scored={row['n_scored']}/{row['n_total']}"
+                    )
         return
 
     if "feature_experiment" in cfg:

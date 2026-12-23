@@ -343,6 +343,58 @@ python verify_08.py outputs/wands/benchmark/full/benchmark_a_checked_01 `
 Старые профили 01–07b не импортируют faiss/torch/sentence-transformers и не
 меняют профиль поиска по умолчанию (BM25); test остаётся закрытым.
 
+## Cross-Encoder reranking (09): перестановка головы сохранённых выдач
+
+Профиль `configs/wands_rerank.yaml` читает завершённый запуск 08 и профиль 07b
+с BM25 `judged_pool`. Модель — `cross-encoder/ms-marco-MiniLM-L6-v2` с ревизией
+`233902d25c440f23af6f7d6e94d2946bac0bee0a`, один сырой логит на пару
+`(query_text, title)` без префикса BGE, FP32, `max_length=128`, padding по
+батчу, `truncation=True`, eval/inference mode. На CPU используется батч 32;
+для CUDA нужна совместимая сборка Torch и отдельная проверка драйвера.
+Перед запуском проверьте `rerank.hybrid_run` (завершённый запуск 08) и
+`rerank.judged_pool_benchmark_run` (07b; для debug допустимо `null`).
+Test не кодируется и не оценивается.
+
+Стадии и повторная оценка из сохранённых логитов (без модели, сети и Torch):
+
+```powershell
+python -m main --config configs/wands_rerank.yaml                # all
+python -m main --config configs/wands_rerank.yaml --stage score
+python -m main --config configs/wands_rerank.yaml --stage rerank
+python -m main --config configs/wands_rerank.yaml --stage evaluate
+```
+
+`score` проверяет режим, `split_id`, контрольные суммы запросов, каталога,
+выбранных выдач 08 и BM25 `judged_pool`, затем считает логиты для всех пар
+головы до максимальной глубины (полный `full_catalog` top-N и голова BM25
+`judged_pool` до 50) один раз на пару `(request_id, item_id)`. Сырые логиты
+сохраняются в `scores.parquet`; кеш `ce_<key>.parquet/.json` разделён по обоим
+текстам, модели, ревизии, параметрам токенизации/вычислений и проверяет SHA-256
+Parquet и полезной нагрузки. При попадании в кеш модель не загружается.
+`rerank` для каждого `N` из `depths` заново сортирует первые `min(N, L)` по
+убыванию логита, затем исходному рангу и `item_id`, хвост оставляет на месте;
+сохраняются `source_rank`, `source_score`, `ce_logit`, `final_rank`,
+`was_reranked`, контрольные списки и проверяются состав/голова/хвост/ранги.
+`evaluate` считает `full_catalog` (Recall@10, MRR@10, Judged@10, Recall@100,
+Judged@100, пустые выдачи и потолок Recall@10 внутри исходного top-N) и
+отдельный `judged_pool` NDCG@10 по всем размеченным парам BM25 из 07b с
+проверкой совпадения ключей с judgments. Парные интервалы — 10 000 повторов,
+seed 42, общие запросы; для `rrf:N=50` дополнительно сохранены интервалы
+против `dense:N=50` и `dense:N=20`.
+
+Выходы: `outputs/wands/rerank/{full,debug}/{run_id}/` — `config.yaml`,
+`metadata.json` (хеши входов 08, версии, устройство, токенизация, кеш,
+тайминги, пиковая RAM/VRAM), `scores.parquet`, таблицы
+`baseline_*_{split}.parquet` / `reranked_*_{split}.parquet`,
+`full_catalog_{summary,bootstrap,table,per_request}.*` и при включённом
+07b — `judged_pool_{summary,bootstrap,table,per_request}.*`. Занятый `run_id`
+отклоняется до загрузки модели; `score → rerank → evaluate` и повторный
+`evaluate` не меняют прежние входы, а подмена логитов/выдач/входов 08
+отклоняется по контрольным суммам. Для выбора на train и подтверждения на
+validation используйте отдельные `splits` (например `[train]`, затем
+`[validation]` с выбранным источником) и фиксируйте правило выбора до
+обращения к validation.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

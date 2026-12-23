@@ -1,0 +1,46 @@
+general:
+  seed: 42
+  debug: false
+data:
+  adapter: wands
+  task: search
+  raw_dir: data/wands/raw
+  processed_dir: data/wands/processed
+  source_mode: pinned
+  labels: {Irrelevant: 0, Partial: 1, Exact: 2}
+  split:
+    train_fraction: 0.6
+    validation_fraction: 0.2
+    test_fraction: 0.2
+    debug_fraction: 0.1
+retrieval:
+  name: bm25
+  method: lucene
+  k1: 1.5
+  b: 0.75
+  k: 100
+metrics:
+  ks: [10, 100]
+  min_label: 2
+  names: [recall, mrr, judged, ndcg]
+  protocols:
+    full_catalog: [recall, mrr, judged]
+    judged_pool: [ndcg]
+rerank:
+  hybrid_run: outputs/wands/hybrid/full/bge_bm25_rrf_checked_01
+  judged_pool_benchmark_run: outputs/wands/benchmark/full/benchmark_a_checked_01
+  output_root: outputs/wands/rerank
+  run_id: ce_rerank_01
+  source_run_id: null
+  splits: [train, validation]
+  sources: [bm25, dense, rrf]
+  depths: [10, 20, 50]
+  model: cross-encoder/ms-marco-MiniLM-L6-v2
+  revision: 233902d25c440f23af6f7d6e94d2946bac0bee0a
+  device: cpu
+  max_length: 128
+  batch_size: 32
+  precision: fp32
+  cache_dir: data/wands/rerank/cache
+  model_cache_dir: data/wands/hf_cache
+  local_model: null
