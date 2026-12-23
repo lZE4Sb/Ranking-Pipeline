@@ -599,6 +599,25 @@ python -m main --config configs/personal_train.yaml --stage evaluate
 Повторный `evaluate` и `apply` не переобучают ALS и CatBoost. Test закрыт;
 validation 2015-08-24 остаётся ранее использованной.
 
+Для этапа 12b добавлены стадии `features`, `rank` и `apply` (при наличии
+секции `personal.model`; она же включается в `all`). Схема `personal_v1`
+зарегистрирована в `src/features.py` со строгим списком 11 признаков; WANDS
+продолжает использовать `query_title_overlap_v1`/`v2` и прежний токенизатор.
+`features.parquet` строится на всех запросах по `hybrid`-кандидатам без
+чтения `judgments.parquet`. `rank` использует только более ранние train-срезы
+(03.08 → 10.08; 03.08+10.08 → 17.08; 03.08+10.08+17.08 → 24.08), соединяет
+бинарные метки строго по `(request_id, item_id)`, сохраняет исходные степени
+1–3 отдельно, отсекает константные группы только при обучении и сохраняет
+порядок дат, пользователей и `hybrid_rank`. `apply` загружает готовые ALS,
+списки и модель, пересортировывает ровно ту же сотню (score desc, более
+ранний `hybrid_rank`, затем `item_id`) и сохраняет `ranked_candidates.parquet`
+с `ranker_score` и исходным `hybrid_rank`. `evaluate` добавляет источник
+`hybrid_ranked` и парные интервалы `hybrid_ranked_vs_hybrid`; при сортировке
+тех же ID Recall@100 совпадает на каждом запросе. `features` и `apply` не
+читают `judgments.parquet`, `evaluate` требует его вернуть. Зафиксированные
+параметры, признаки, критерии и расписание окон лежат в
+`configs/personal_manifest.json`.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

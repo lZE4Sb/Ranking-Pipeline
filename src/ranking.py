@@ -27,6 +27,7 @@ from src.features import (
     TOKENIZATION_SCHEME,
     build_features,
     schema_columns,
+    schema_tokenization_scheme,
 )
 
 KEYS = [REQUEST_ID, ITEM_ID]
@@ -131,7 +132,10 @@ def extract_feature_matrix(
 
 
 def attach_labels_exact(
-    features: pl.DataFrame, judgments: pl.DataFrame
+    features: pl.DataFrame,
+    judgments: pl.DataFrame,
+    *,
+    preserve_row_order: bool = False,
 ) -> pl.DataFrame:
     """Присоединить label по обоим ключам с проверкой 1:1 и числа строк."""
     _validate_key_frame(features, "features")
@@ -171,7 +175,9 @@ def attach_labels_exact(
 
     joined = features.join(
         judgments.select([*KEYS, LABEL]), on=KEYS, how="left"
-    ).sort(KEYS)
+    )
+    if not preserve_row_order:
+        joined = joined.sort(KEYS)
     if joined.height != features.height or joined[LABEL].null_count() > 0:
         raise ValueError("1:1 label join failed")
     return joined
@@ -194,12 +200,20 @@ def prepare_training_set(
     *,
     feature_names: list[str] | tuple[str, ...],
     drop_constant_groups: bool,
+    feature_schema_version: str | None = None,
+    preserve_row_order: bool = False,
 ) -> TrainingSet:
     """Собрать X, y и группы для обучения; фильтр только по train-настройке."""
-    names = validate_feature_names(feature_names)
+    names = validate_feature_names(
+        feature_names, feature_schema_version=feature_schema_version
+    )
     # Проверить признаки до присоединения y: null/NaN/Inf и тип колонок.
-    extract_feature_matrix(features, names)
-    joined = attach_labels_exact(features, judgments)
+    extract_feature_matrix(
+        features, names, feature_schema_version=feature_schema_version
+    )
+    joined = attach_labels_exact(
+        features, judgments, preserve_row_order=preserve_row_order
+    )
     rows_before = joined.height
     groups_before = joined[REQUEST_ID].n_unique()
 
@@ -212,6 +226,7 @@ def prepare_training_set(
         )
         if constant_ids:
             joined = joined.filter(~pl.col(REQUEST_ID).is_in(constant_ids))
+    if not preserve_row_order:
         joined = joined.sort(KEYS)
 
     if joined.height == 0:
@@ -239,10 +254,18 @@ def prepare_training_set(
     )
 
 
-def fit_catboost_ranker(training_set: TrainingSet, model_cfg) -> CatBoostRanker:
+def fit_catboost_ranker(
+    training_set: TrainingSet,
+    model_cfg,
+    *,
+    feature_schema_version: str | None = None,
+) -> CatBoostRanker:
     """Обучить CatBoostRanker по фиксированным параметрам конфига."""
     feature_names = list(training_set.feature_names)
-    X = extract_feature_matrix(training_set.features, feature_names)
+    X = extract_feature_matrix(
+        training_set.features, feature_names,
+        feature_schema_version=feature_schema_version,
+    )
     pool = Pool(
         data=X,
         label=training_set.labels,
@@ -268,11 +291,15 @@ def predict_ranker(
     model,
     features: pl.DataFrame,
     feature_names: list[str] | tuple[str, ...],
+    *,
+    feature_schema_version: str | None = None,
 ) -> pl.DataFrame:
     """Предсказать scores по одним признакам и вернуть (request_id, item_id, score)."""
     names = list(feature_names)
     _validate_key_frame(features, "features")
-    X = extract_feature_matrix(features, names)
+    X = extract_feature_matrix(
+        features, names, feature_schema_version=feature_schema_version
+    )
     if features.height == 0:
         return pl.DataFrame(
             schema={REQUEST_ID: pl.String, ITEM_ID: pl.String, "score": pl.Float64}
@@ -323,6 +350,7 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
         experiment.get("feature_schema_version", FEATURE_SCHEMA_VERSION_V1)
     )
     expected_columns = tuple(schema_columns(schema_version))
+    tokenization_scheme = schema_tokenization_scheme(schema_version)
     feature_names = tuple(experiment["feature_names"])
     if feature_names != expected_columns:
         raise ValueError(
@@ -337,7 +365,7 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
 
     feature_schema = {
         "feature_names": list(feature_names),
-        "tokenization_scheme": TOKENIZATION_SCHEME,
+        "tokenization_scheme": tokenization_scheme,
         "feature_schema_version": schema_version,
     }
     feature_schema_path = output_dir / "feature_schema.json"
@@ -352,7 +380,7 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
 
     metadata = dict(experiment["metadata"])
     metadata["feature_names"] = list(feature_names)
-    metadata["tokenization_scheme"] = TOKENIZATION_SCHEME
+    metadata["tokenization_scheme"] = tokenization_scheme
     metadata["feature_schema_version"] = schema_version
     metadata["training_stats"] = experiment["training_stats"]
     metadata["library_versions"] = {
@@ -441,17 +469,6 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
     ):
         raise ValueError("feature_schema.json: некорректный список признаков")
 
-    schema_token = schema.get("tokenization_scheme")
-    metadata_token = metadata.get("tokenization_scheme")
-    if (
-        schema_token != metadata_token
-        or schema_token != TOKENIZATION_SCHEME
-    ):
-        raise ValueError(
-            "tokenization scheme mismatch: "
-            f"schema={schema_token!r}, metadata={metadata_token!r}, "
-            f"current={TOKENIZATION_SCHEME!r}"
-        )
     schema_version = schema.get("feature_schema_version")
     metadata_version = metadata.get("feature_schema_version")
     if schema_version != metadata_version or schema_version not in SCHEMA_BY_VERSION:
@@ -459,6 +476,15 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
             "feature schema version mismatch: "
             f"schema={schema_version!r}, metadata={metadata_version!r}, "
             f"registered={sorted(SCHEMA_BY_VERSION)}"
+        )
+    expected_token = schema_tokenization_scheme(schema_version)
+    schema_token = schema.get("tokenization_scheme")
+    metadata_token = metadata.get("tokenization_scheme")
+    if schema_token != metadata_token or schema_token != expected_token:
+        raise ValueError(
+            "tokenization scheme mismatch: "
+            f"schema={schema_token!r}, metadata={metadata_token!r}, "
+            f"expected={expected_token!r}"
         )
     expected_names = tuple(schema_columns(schema_version))
     if feature_names != expected_names:
@@ -486,7 +512,7 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
     return LoadedRanker(
         model=model,
         feature_names=feature_names,
-        tokenization_scheme=str(schema_token),
+        tokenization_scheme=None if schema_token is None else str(schema_token),
         feature_schema_version=str(schema_version),
         metadata=metadata,
         config=config,
@@ -496,17 +522,23 @@ def load_ranker_run(artifact_dir: str | Path) -> LoadedRanker:
 def predict_loaded_ranker(
     loaded: LoadedRanker, features: pl.DataFrame
 ) -> pl.DataFrame:
-    if loaded.tokenization_scheme != TOKENIZATION_SCHEME:
-        raise ValueError(
-            "tokenization scheme mismatch: "
-            f"artifact={loaded.tokenization_scheme!r}, current={TOKENIZATION_SCHEME!r}"
-        )
     if loaded.feature_schema_version not in SCHEMA_BY_VERSION:
         raise ValueError(
             "unknown feature schema version in artifact: "
             f"{loaded.feature_schema_version!r}"
         )
-    return predict_ranker(loaded.model, features, loaded.feature_names)
+    expected_token = schema_tokenization_scheme(loaded.feature_schema_version)
+    if loaded.tokenization_scheme != expected_token:
+        raise ValueError(
+            "tokenization scheme mismatch: "
+            f"artifact={loaded.tokenization_scheme!r}, expected={expected_token!r}"
+        )
+    return predict_ranker(
+        loaded.model,
+        features,
+        loaded.feature_names,
+        feature_schema_version=loaded.feature_schema_version,
+    )
 
 
 def predict_from_artifact(

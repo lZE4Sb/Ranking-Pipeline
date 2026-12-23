@@ -9,6 +9,7 @@ import polars as pl
 
 FEATURE_SCHEMA_VERSION_V1 = "query_title_overlap_v1"
 FEATURE_SCHEMA_VERSION_V2 = "query_title_overlap_bm25_v2"
+FEATURE_SCHEMA_VERSION_PERSONAL_V1 = "personal_v1"
 FEATURE_SCHEMA_VERSION = FEATURE_SCHEMA_VERSION_V1
 TOKENIZATION_SCHEME = "lower_regex_[a-z0-9]+_v1"
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -21,6 +22,19 @@ FEATURE_COLUMNS_V1 = [
     "n_title",
 ]
 FEATURE_COLUMNS_V2 = [*FEATURE_COLUMNS_V1, "bm25_score"]
+FEATURE_COLUMNS_PERSONAL_V1 = [
+    "hybrid_rank",
+    "recent_rank0",
+    "views_users_log",
+    "als_dot",
+    "seen",
+    "days_since_last",
+    "events_ui",
+    "max_action_ui",
+    "n_user_items",
+    "als_unseen_rank0",
+    "is_pop_backfill",
+]
 FEATURE_COLUMNS = FEATURE_COLUMNS_V1
 FEATURE_SCHEMAS = {
     "v1": {
@@ -30,6 +44,11 @@ FEATURE_SCHEMAS = {
     "v2": {
         "version": FEATURE_SCHEMA_VERSION_V2,
         "columns": tuple(FEATURE_COLUMNS_V2),
+    },
+    "personal_v1": {
+        "version": FEATURE_SCHEMA_VERSION_PERSONAL_V1,
+        "columns": tuple(FEATURE_COLUMNS_PERSONAL_V1),
+        "tokenization_scheme": None,
     },
 }
 SCHEMA_BY_VERSION = {
@@ -52,6 +71,14 @@ def schema_version(schema_name_or_version: str) -> str:
     if schema_name_or_version in SCHEMA_BY_VERSION:
         return schema_name_or_version
     raise ValueError(f"unknown feature schema {schema_name_or_version!r}")
+
+
+def schema_tokenization_scheme(schema_name_or_version: str) -> str | None:
+    name = schema_version(schema_name_or_version)
+    spec = SCHEMA_BY_VERSION[name]
+    if "tokenization_scheme" in spec:
+        return spec["tokenization_scheme"]
+    return TOKENIZATION_SCHEME
 
 
 def add_bm25_score(

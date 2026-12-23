@@ -29,6 +29,14 @@ personal:
     random_state: 42
     num_threads: 2
     use_cg: true
+  model:
+    loss_function: QuerySoftMax
+    iterations: 100
+    depth: 6
+    learning_rate: 0.1
+    random_seed: 42
+    task_type: CPU
+    thread_count: 2
   metrics:
     ks: [10, 100]
     min_label: 1
