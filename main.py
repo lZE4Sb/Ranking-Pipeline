@@ -896,7 +896,14 @@ def _validate_policies(root: DictConfig) -> None:
     restrictions = _field(p, "policies.restrictions")
     if not isinstance(restrictions, DictConfig):
         raise TypeError("policies.restrictions must be a mapping")
-    parse_restrictions(restrictions)
+    rules = parse_restrictions(restrictions)
+    # В сохранённой выдаче WANDS нет контекста для жёстких запретов.
+    if (rules.availability_enabled or rules.forbidden_pairs_enabled
+            or rules.source_item_exclusion_enabled
+            or any(mode != "allow" for _, mode, _ in rules.history_rules)):
+        raise ValueError("WANDS policies lack request context for active restrictions")
+    if top_k > 10:
+        raise ValueError("policies.top_k cannot exceed the evaluation cutoff 10")
 
     metrics = _section(root, "metrics")
     if int(metrics.min_label) != 2 or root.data.labels.get("Exact") != 2:
@@ -912,8 +919,8 @@ def _validate_policies(root: DictConfig) -> None:
             "policies metrics.protocols.full_catalog must be [recall, mrr, judged]"
         )
     ks = {int(k) for k in metrics.ks}
-    if 10 not in ks:
-        raise ValueError("policies metrics.ks must include 10")
+    if ks != {10}:
+        raise ValueError("policies metrics.ks must be [10]")
 
 
 def load_config(path: str | Path = "config.yaml") -> DictConfig:

@@ -7,8 +7,7 @@ import math
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Mapping, Sequence
 
 import polars as pl
@@ -57,11 +56,15 @@ def parse_restrictions(cfg) -> Restrictions:
         else:
             window = None
         rules.append((str(event_type), str(mode), window))
+    for key, block in (("availability", avail), ("forbidden_pairs", forbidden),
+                       ("source_item_exclusion", source)):
+        if type(block.get("enabled", False)) is not bool:
+            raise TypeError(f"{key}.enabled must be a bool")
     return Restrictions(
-        availability_enabled=bool(avail.get("enabled", False)),
+        availability_enabled=avail.get("enabled", False),
         availability_on_missing=on_missing,
-        forbidden_pairs_enabled=bool(forbidden.get("enabled", False)),
-        source_item_exclusion_enabled=bool(source.get("enabled", False)),
+        forbidden_pairs_enabled=forbidden.get("enabled", False),
+        source_item_exclusion_enabled=source.get("enabled", False),
         history_rules=tuple(rules),
     )
 
@@ -74,6 +77,13 @@ class Admissibility:
 
 class MissingStatusError(ValueError):
     """Нет обязательного статуса доступности при on_missing=error."""
+
+
+def _seconds(ts: datetime) -> float:
+    # Независимо от локальной временной зоны процесса. Окно для datetime в секундах.
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.timestamp()
 
 
 class HistoryIndex:
@@ -98,7 +108,7 @@ class HistoryIndex:
             if user_id is None or item_id is None or event_type is None or ts is None:
                 raise ValueError("history event contains nulls")
             if isinstance(ts, datetime):
-                value = ts.timestamp()
+                value = _seconds(ts)
             elif type(ts) in (int, float) and math.isfinite(ts):
                 value = float(ts)
             else:
@@ -117,7 +127,7 @@ class HistoryIndex:
         if not times:
             return None
         if isinstance(as_of, datetime):
-            bound = as_of.timestamp()
+            bound = _seconds(as_of)
         elif type(as_of) in (int, float) and math.isfinite(as_of):
             bound = float(as_of)
         else:
@@ -153,6 +163,19 @@ def _context_values(context) -> dict:
     if isinstance(context, Mapping):
         return dict(context)
     raise TypeError("context must be AdmissibilityContext, mapping or None")
+
+
+def _prepare_context(context, restrictions):
+    values = _context_values(context)
+    if restrictions.forbidden_pairs_enabled and values.get("prohibited_pairs") is None:
+        raise ValueError("prohibited_pairs required when forbidden_pairs is enabled")
+    if restrictions.source_item_exclusion_enabled and values.get("source_items") is None:
+        raise ValueError("source_items required when source_item_exclusion is enabled")
+    if any(mode != "allow" for _, mode, _ in restrictions.history_rules):
+        history = values.get("history")
+        if not isinstance(history, HistoryIndex):
+            values["history"] = HistoryIndex(history)
+    return values
 
 
 def _status_value(value):
@@ -246,7 +269,7 @@ def check_admissibility(
             if last_ts is None:
                 continue
             if isinstance(as_of, datetime):
-                age = as_of.timestamp() - last_ts
+                age = _seconds(as_of) - last_ts
             else:
                 age = float(as_of) - last_ts
             if mode == "exclude":
@@ -277,10 +300,15 @@ class Candidate:
     source_rank: int
 
 
-def to_candidates(candidates) -> list[Candidate]:
+def to_candidates(candidates, *, request_id: str | None = None) -> list[Candidate]:
     """Привести входной список к Candidate с обязательной исходной позицией."""
     parsed: list[Candidate] = []
     if isinstance(candidates, pl.DataFrame):
+        if request_id is not None and "request_id" in candidates.columns:
+            if candidates["request_id"].null_count() or (candidates["request_id"] != request_id).any():
+                raise ValueError("candidate request_id mismatch")
+        if "source_rank" in candidates.columns and not candidates.schema["source_rank"].is_integer():
+            raise ValueError("source_rank must be integer")
         missing = [c for c in ("item_id", "source_rank") if c not in candidates.columns]
         if missing:
             raise ValueError(f"candidates missing columns {missing}")
@@ -295,17 +323,19 @@ def to_candidates(candidates) -> list[Candidate]:
             elif isinstance(raw, str):
                 parsed.append(Candidate(raw, pos + 1))
             elif isinstance(raw, Mapping):
-                if "item_id" not in raw:
+                if request_id is not None and raw.get("request_id", request_id) != request_id:
+                    raise ValueError("candidate request_id mismatch")
+                if raw.get("item_id") is None:
                     raise ValueError("candidate mapping must contain item_id")
                 if "source_rank" not in raw:
                     raise ValueError("source_rank is required for candidate")
-                parsed.append(Candidate(str(raw["item_id"]), int(raw["source_rank"])))
+                parsed.append(Candidate(str(raw["item_id"]), raw["source_rank"]))
             else:
                 raise TypeError(f"unsupported candidate type {type(raw).__name__}")
     if any(not c.item_id for c in parsed):
         raise ValueError("candidate item_id must be non-empty")
     ranks = [c.source_rank for c in parsed]
-    if any(r <= 0 for r in ranks) or len(set(ranks)) != len(ranks):
+    if any(type(r) is not int or r <= 0 for r in ranks) or len(set(ranks)) != len(ranks):
         raise ValueError("source_rank must be unique positive ints")
     if len({c.item_id for c in parsed}) != len(parsed):
         raise ValueError("candidates contain duplicate item_id")
@@ -499,7 +529,9 @@ def live_rank(
         head_limit = top_k
     if type(head_limit) is not int or head_limit < top_k:
         raise ValueError("head_limit must be an int >= top_k")
-    cands = to_candidates(candidates)
+    cands = to_candidates(candidates, request_id=request_id)
+    context = _prepare_context(context, restrictions)
+    final_ctx = context if final_context is None else _prepare_context(final_context, restrictions)
     head, reserve, logs = _pre_filter(
         request_id, cands, restrictions, context, head_limit=head_limit
     )
@@ -527,16 +559,10 @@ def live_rank(
         if not math.isfinite(value):
             raise ValueError("scorer returned non-finite score")
     ranked = sorted(head, key=lambda c: (-scores[c.item_id], c.source_rank, c.item_id))
-    ranked_entries = [(cand, "head", "selected", "selected") for cand in ranked]
-    final_ctx = context if final_context is None else final_context
-    # If scoring stops at top_k before exhausting head, remaining head items
-    # still form a reserve in original source order for the final check.
-    remaining_head = [
-        c
-        for c in head
-        if c not in ranked[:top_k]
-    ]
-    remaining = sorted(remaining_head + reserve, key=lambda c: c.source_rank)
+    ranked_entries = [(cand, "head", "selected", "selected") for cand in ranked[:top_k]]
+    # При выбытии из top-K сохраняем исходный порядок резерва.
+    chosen_ids = {c.item_id for c in ranked[:top_k]}
+    remaining = [c for c in head if c.item_id not in chosen_ids] + reserve
     selected, logs, violations = _finalize(
         request_id,
         ranked_entries,
@@ -588,6 +614,8 @@ def apply_diversity_policy(
     classes: Mapping[str, str] | None = None,
     vectors: Mapping[str, object] | None = None,
     mmr_lambda: float = 0.5,
+    max_per_title: int = 1,
+    max_per_class: int = 3,
 ) -> ListOutcome:
     """Аналитическая политика на голове списка (top_k из head_limit)."""
     if policy not in ("control", "title_cap", "class_cap", "mmr"):
@@ -596,7 +624,9 @@ def apply_diversity_policy(
         raise ValueError("top_k must be a positive int")
     if type(head_limit) is not int or head_limit < top_k:
         raise ValueError("head_limit must be an int >= top_k")
-    cands = to_candidates(candidates)
+    cands = to_candidates(candidates, request_id=request_id)
+    context = _prepare_context(context, restrictions)
+    final_ctx = context if final_context is None else _prepare_context(final_context, restrictions)
     head, reserve, logs = _pre_filter(
         request_id, cands, restrictions, context, head_limit=head_limit
     )
@@ -607,16 +637,26 @@ def apply_diversity_policy(
         chosen = head[:top_k]
         selected_entries = [(c, "head", "selected", "selected") for c in chosen]
     elif policy in ("title_cap", "class_cap"):
-        cap = 1 if policy == "title_cap" else 3
+        cap = max_per_title if policy == "title_cap" else max_per_class
+        if type(cap) is not int or cap <= 0:
+            raise ValueError("quota must be a positive int")
         groups = titles if policy == "title_cap" else classes
         if groups is None:
             raise ValueError(f"{policy} requires title/class mapping")
         counts: dict[str, int] = defaultdict(int)
         chosen: list[Candidate] = []
         deferred: list[tuple[Candidate, str]] = []
+        # Выбывшие товары не занимают квоту. Сначала ищем допустимые
+        # альтернативы в голове и только затем ослабляем ограничение.
         for cand in head:
             if len(chosen) == top_k:
                 break
+            if final_context is not None:
+                decision = _check_context(request_id, cand.item_id, restrictions, final_ctx)
+                if not decision.allowed:
+                    logs.append(_log_row(request_id, cand.item_id, cand.source_rank,
+                                         "skipped_final", str(decision.reason), origin="head"))
+                    continue
             group = groups.get(cand.item_id, "") or ""
             if group and counts[group] >= cap:
                 deferred.append((cand, f"quota_{policy}"))
@@ -655,7 +695,7 @@ def apply_diversity_policy(
         else:
             vec_map = _normalized_vectors(vectors, [c.item_id for c in head])
             matrix = np.stack([vec_map[c.item_id] for c in head])
-            sims = matrix @ matrix.T
+            sims = np.clip(matrix @ matrix.T, 0.0, 1.0)
             length = len(head)
             chosen_idx: list[int] = []
             target = min(top_k, length)
@@ -681,7 +721,9 @@ def apply_diversity_policy(
         [c for c in head if c.item_id not in selected_ids] + reserve,
         key=lambda c: c.source_rank,
     )
-    final_ctx = context if final_context is None else final_context
+    if policy in ("title_cap", "class_cap"):
+        # При недоборе голова уже исчерпана, включая отложенные позиции.
+        remaining = reserve
     selected, logs, violations = _finalize(
         request_id,
         selected_entries,
@@ -691,6 +733,20 @@ def apply_diversity_policy(
         top_k=top_k,
         logs=logs,
     )
+    if policy in ("title_cap", "class_cap"):
+        # Отдельно учесть ослабления среди добранных из хвоста.
+        for row in selected:
+            if row["origin"] != "reserve":
+                continue
+            group = groups.get(row["item_id"], "")
+            if group:
+                if counts[group] >= cap:
+                    relaxed_slots += 1
+                    row["reason"] = f"quota_{policy}"
+                    for entry in logs:
+                        if entry["item_id"] == row["item_id"] and entry["action"] == "backfilled":
+                            entry["reason"] = row["reason"]
+                counts[group] += 1
     return ListOutcome(
         selected,
         logs,

@@ -577,3 +577,63 @@ def test_parse_restrictions_validation():
         parse_restrictions({"history": {"viewed": {"mode": "bad"}}})
     with pytest.raises(ValueError, match="window"):
         parse_restrictions({"history": {"viewed": {"mode": "cooldown"}}})
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_foreign_request_rejected_before_scoring(as_frame):
+    rows = [{"request_id": "foreign", "item_id": "b", "source_rank": 1}]
+    candidates = pl.DataFrame(rows) if as_frame else rows
+    with pytest.raises(ValueError, match="request_id"):
+        live_rank("q", candidates, lambda _: pytest.fail("foreign item"),
+                  restrictions=Restrictions(), context=None)
+    with pytest.raises(ValueError, match="request_id"):
+        apply_diversity_policy("q", candidates, policy="control",
+                               restrictions=Restrictions(), context=None)
+
+
+def test_final_backfill_respects_original_order_and_logs_once():
+    ctx = {"availability": dict.fromkeys("abcd", True)}
+    opts = dict(restrictions=Restrictions(availability_enabled=True),
+                context=ctx, top_k=2, head_limit=4)
+    for blocked, expected in [("c", ["d", "a"]), ("abc", ["d"])]:
+        final = {"availability": {i: i not in blocked for i in "abcd"}}
+        out = live_rank("q", list("abcd"), lambda _: [1, 2, 3, 4], final_context=final, **opts)
+        assert [x["item_id"] for x in out.selected] == expected
+        assert len({x["item_id"] for x in out.log}) == len(out.log)
+        assert out.underfilled_slots == 2 - len(expected)
+        if len(expected) == 2:
+            assert out.selected[1]["reason"] == "reserve_backfill"
+
+
+def test_iterator_history_indexed_once():
+    history = iter([("u", "b", "viewed", 9)])
+    scorer = RecordingScorer({"a": 1, "b": 2})
+    out = live_rank("q", ["a", "b"], scorer, top_k=2,
+                    restrictions=Restrictions(history_rules=(("viewed", "exclude", None),)),
+                    context={"history": history, "user_id": "u", "as_of": 10})
+    assert scorer.calls == [[("q", "a")]]
+    assert [r["item_id"] for r in out.selected] == ["a"]
+
+
+@pytest.mark.parametrize("limit,expected,relaxed", [(4, "ad", 0), (3, "ab", 1), (2, "ab", 1)])
+def test_final_status_before_soft_quota(limit, expected, relaxed):
+    out = apply_diversity_policy(
+        "q", list("acbd"), policy="title_cap", titles=dict(a="x", b="x", c="y", d="z"),
+        restrictions=Restrictions(availability_enabled=True), top_k=2, head_limit=limit,
+        context={"availability": dict.fromkeys("abcd", True)},
+        final_context={"availability": dict(a=True, b=True, c=False, d=True)},
+    )
+    assert [r["item_id"] for r in out.selected] == list(expected)
+    assert out.relaxed_slots == relaxed
+    assert len({x["item_id"] for x in out.log}) == len(out.log)
+    if relaxed:
+        assert out.selected[-1]["reason"] == "quota_title_cap"
+
+
+def test_mmr_negative_cosine_is_not_a_bonus():
+    out = apply_diversity_policy(
+        "q", ["a", "b", "c"], policy="mmr", top_k=2, head_limit=3,
+        restrictions=Restrictions(), context=None, mmr_lambda=0.0,
+        vectors={"a": [1, 0], "b": [0, 1], "c": [-1, 0]},
+    )
+    assert [r["item_id"] for r in out.selected] == ["a", "b"]

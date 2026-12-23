@@ -485,3 +485,38 @@ def test_policies_config_profile_and_validation():
     bad.policies.diversity.mmr["lambda"] = 1.5
     with pytest.raises(ValueError, match="lambda"):
         _validate_policies(bad)
+
+
+def test_changed_caps_are_used_in_apply(tmp_path):
+    _, rerank, catalog = _make_policy_fixture(tmp_path)
+    cfg = _make_policy_cfg(tmp_path, rerank, catalog)
+    cfg.policies.diversity.title_cap.max_per_title = 2
+    cfg.policies.diversity.class_cap.max_per_class = 1
+    run = run_policies(cfg, stage="apply")
+    lists = pl.read_parquet(run["output_dir"] / "lists_train.parquet")
+    subset = lists.filter((pl.col("source") == "bm25") & (pl.col(REQUEST_ID) == "r1"))
+    for policy, expected in (("title_cap", ["i1", "i2"]), ("class_cap", ["i1", "i5"])):
+        rows = subset.filter(pl.col("policy") == policy).sort("final_rank")
+        assert rows[ITEM_ID].to_list() == expected
+
+
+@pytest.mark.parametrize("key", ["source_item_exclusion", "forbidden_pairs", "availability"])
+def test_wands_rejects_restrictions_without_context(key):
+    cfg = load_config("configs/wands_policies.yaml")
+    cfg.policies.restrictions[key].enabled = "false"
+    with pytest.raises(TypeError, match="enabled"):
+        _validate_policies(cfg)
+    cfg.policies.restrictions[key].enabled = True
+    with pytest.raises(ValueError, match="context"):
+        _validate_policies(cfg)
+
+
+def test_wands_fixed_evaluation_cutoff():
+    cfg = load_config("configs/wands_policies.yaml")
+    cfg.policies.top_k = 15
+    with pytest.raises(ValueError, match="top_k"):
+        _validate_policies(cfg)
+    cfg.policies.top_k = 10
+    cfg.metrics.ks = [5, 10]
+    with pytest.raises(ValueError, match="metrics.ks"):
+        _validate_policies(cfg)

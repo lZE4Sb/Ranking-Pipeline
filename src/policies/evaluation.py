@@ -170,7 +170,7 @@ def evaluate_diversity(
         lambda: defaultdict(list)
     )
     for row in lists.select(
-        ["source", "policy", REQUEST_ID, ITEM_ID, "final_rank", "origin", "action"]
+        ["source", "policy", REQUEST_ID, ITEM_ID, "final_rank", "origin", "action", "reason"]
     ).sort(["source", "policy", REQUEST_ID, "final_rank"]).iter_rows(named=True):
         grouped[(row["source"], row["policy"])][row[REQUEST_ID]].append(row)
 
@@ -202,7 +202,7 @@ def evaluate_diversity(
             underfilled_slots += top_k - len(items)
             if len(items) < top_k:
                 underfilled += 1
-            soft_back = sum(1 for r in rows if r.get("origin") == "quota_deferred")
+            soft_back = sum(r["action"] == "backfilled" and r["reason"] == f"quota_{policy}" for r in rows)
             relaxed_slots += soft_back
             if soft_back:
                 relaxed_queries += 1

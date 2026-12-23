@@ -344,6 +344,8 @@ def _apply_stage(cfg, root: Path, metadata: dict) -> dict:
                         classes=ref.classes if policy == "class_cap" else None,
                         vectors=ref.vectors if policy == "mmr" else None,
                         mmr_lambda=diversity["mmr"]["lambda"],
+                        max_per_title=diversity["title_cap"]["max_per_title"],
+                        max_per_class=diversity["class_cap"]["max_per_class"],
                     )
                     if outcome.hard_violations:
                         raise ValueError(
@@ -589,7 +591,7 @@ def _evaluate_stage(cfg, root: Path) -> dict:
         "test_used": False,
         "validation_previously_used": "validation" in params["splits"],
         "note": (
-            "isolated diversity policies on fixed top-20 heads of saved 09 "
+            f"isolated diversity policies on fixed top-{params['head_size']} heads of saved 09 "
             "full_catalog lists; soft quotas; MMR source-order relevance; "
             "unknown product_class excluded from quota and reported separately"
         ),
