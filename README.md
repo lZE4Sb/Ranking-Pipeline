@@ -4,12 +4,13 @@
 воспроизводимая выдача, отбор решений для пилота и таблица изменений качества,
 времени и памяти относительно простого baseline.
 
-Текущее состояние — этапы 01–07a: окружение, конфиг и seed, групповой
+Текущее состояние — этапы 01–07b: окружение, конфиг и seed, групповой
 smoke-тест ранжировщика на CPU, контракты таблиц, синтетические фикстуры,
 разбиение запросов без разрыва групп, реестр метрик, детерминированные
 baseline-оценки, адаптер WANDS, признаки пары запрос–название, обучение
-CatBoostRanker на размеченных группах, сквозной поиск BM25 → CatBoost и
-сравнение схем признаков v1/v2.
+CatBoostRanker на размеченных группах, сквозной поиск BM25 → CatBoost,
+сравнение схем признаков v1/v2 и benchmark A пяти функций потерь на
+групповых фолдах train.
 
 ## Требования
 
@@ -204,6 +205,41 @@ python -m main --config configs/wands_features.yaml --stage rank
 индекса и обучения; схема, токенизация, каталог и настройки BM25 сверяются.
 Test не оценивается. По пилоту v2 не улучшает v1, поэтому штатный профиль v1
 и BM25 для сквозного поиска не меняются.
+
+## Benchmark A (07b): пять моделей на общих групповых фолдах
+
+Дополнительные зависимости профиля `benchmark` (pip, отдельно от core/search):
+
+```powershell
+python -m pip install lightgbm==4.7.0 scikit-learn==1.9.1 mlflow==3.19.0 psutil==7.2.2
+python -m pip check
+```
+
+Запуск и повторная оценка из сохранённых прогнозов (без fit и индекса):
+
+```powershell
+python -m main --config configs/wands_benchmark.yaml
+python -m main --config configs/wands_benchmark.yaml --stage evaluate
+```
+
+`configs/wands_benchmark.yaml` фиксирует только train (288 запросов, три
+групповых фолда по нормализованному `query_text.strip().lower()`, seed 42),
+BM25-кандидатов 100/10, схему признаков v1 и пять моделей: CatBoostRegressor
+RMSE, CatBoostRanker QuerySoftMax, CatBoostRanker PairLogit с `max_pairs=5000`,
+LGBMRanker `rank_xendcg` и `lambdarank`. Одноуровневые группы удаляются только
+из обучающей части каждого фолда; OOF-метрики считаются поверх объединённых
+запросов (не усреднением фолдов), в `judged_pool` и `full_catalog`, с парным
+bootstrap (10 000 повторов, seed 42) против BM25 и QuerySoftMax.
+
+Выходы: `outputs/wands/benchmark/full/benchmark_a/` — `folds.parquet`,
+`oof_summary.json`, `oof_table.parquet`, `oof_per_request.parquet`,
+`fold_results.json`, `bootstrap.json`, `predictions/`, `models/` (модели фолдов и
+переобученные финальные), `validation/` (явно помечен ранее использованный
+срез, test закрыт), `metadata.json` с версиями, хешами, таймингами и пиковой
+памятью. MLflow пишет в локальное хранилище из конфига (`sqlite:///mlflow.db`,
+артефакты в `mlartifacts/`), родительский запуск серии и дочерние по методам.
+Старые профили 01–07a не требуют пакетов benchmark при импорте; профиль поиска
+по умолчанию не меняется.
 
 Независимый вызов для новой фразы и для внешней таблицы пар:
 

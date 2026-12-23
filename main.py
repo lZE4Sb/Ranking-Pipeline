@@ -382,6 +382,133 @@ def _validate_feature_experiment(root: DictConfig) -> None:
         )
 
 
+def _validate_benchmark(root: DictConfig) -> None:
+    if "benchmark" not in root:
+        return
+    if "model" in root or "search" in root or "feature_experiment" in root:
+        raise ValueError(
+            "benchmark profile cannot be combined with model/search/feature_experiment"
+        )
+    if "retrieval" not in root:
+        raise ValueError("benchmark requires a retrieval section")
+    from src.benchmark.models import MODEL_REGISTRY
+
+    b = _section(root, "benchmark")
+    models = _field(b, "benchmark.models")
+    if not isinstance(models, ListConfig) or len(models) == 0:
+        raise ValueError("benchmark.models must be a non-empty list")
+    seen: set[str] = set()
+    for model in models:
+        if type(model) is not str or model not in MODEL_REGISTRY:
+            raise ValueError(
+                f"benchmark.models contains unknown model {model!r}; "
+                f"available: {sorted(MODEL_REGISTRY)}"
+            )
+        if model in seen:
+            raise ValueError(f"benchmark.models has duplicate {model!r}")
+        seen.add(model)
+    top_k = _field(b, "benchmark.top_k")
+    if type(top_k) is not int or top_k <= 0:
+        raise ValueError(f"benchmark.top_k must be a positive int, got {top_k!r}")
+    if top_k > int(root["retrieval"]["k"]):
+        raise ValueError("benchmark.top_k must be <= retrieval.k")
+    folds = _field(b, "benchmark.folds")
+    if type(folds) is not int or folds < 2:
+        raise ValueError(f"benchmark.folds must be an int >= 2, got {folds!r}")
+    fold_seed = _field(b, "benchmark.fold_seed")
+    if type(fold_seed) is not int:
+        raise TypeError("benchmark.fold_seed must be an int")
+    max_pairs = _field(b, "benchmark.pairlogit_max_pairs")
+    if type(max_pairs) is not int or max_pairs <= 0:
+        raise ValueError("benchmark.pairlogit_max_pairs must be a positive int")
+    output_root = _field(b, "benchmark.output_root")
+    if type(output_root) is not str or not output_root.strip():
+        raise TypeError("benchmark.output_root must be a non-empty str")
+    run_id = _field(b, "benchmark.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or len(run_id) > 128
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", run_id)
+    ):
+        raise ValueError("benchmark.run_id must be a safe single path component")
+    reference_path = b.get("validation_reference_artifact", None)
+    if reference_path is not None and (
+        type(reference_path) is not str or not reference_path.strip()
+    ):
+        raise TypeError(
+            "benchmark.validation_reference_artifact must be a non-empty str or null"
+        )
+
+    catboost = _field(b, "benchmark.catboost")
+    if not isinstance(catboost, DictConfig):
+        raise TypeError("benchmark.catboost must be a mapping")
+    for name in ("iterations", "depth", "thread_count"):
+        value = _field(catboost, f"benchmark.catboost.{name}")
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"benchmark.catboost.{name} must be a positive int")
+    lr = _field(catboost, "benchmark.catboost.learning_rate")
+    if not _is_number(lr) or lr <= 0:
+        raise ValueError("benchmark.catboost.learning_rate must be positive")
+    seed = _field(catboost, "benchmark.catboost.random_seed")
+    if type(seed) is not int:
+        raise TypeError("benchmark.catboost.random_seed must be an int")
+    task_type = _field(catboost, "benchmark.catboost.task_type")
+    if task_type != "CPU":
+        raise ValueError("benchmark.catboost.task_type must be 'CPU'")
+
+    lightgbm = _field(b, "benchmark.lightgbm")
+    if not isinstance(lightgbm, DictConfig):
+        raise TypeError("benchmark.lightgbm must be a mapping")
+    for name in (
+        "n_estimators",
+        "learning_rate",
+        "num_leaves",
+        "max_depth",
+        "random_state",
+        "n_jobs",
+        "verbosity",
+    ):
+        value = _field(lightgbm, f"benchmark.lightgbm.{name}")
+        if name == "learning_rate":
+            if not _is_number(value) or value <= 0:
+                raise ValueError("benchmark.lightgbm.learning_rate must be positive")
+        elif type(value) is not int:
+            raise TypeError(f"benchmark.lightgbm.{name} must be an int")
+    if int(lightgbm.num_leaves) <= 0 or int(lightgbm.max_depth) <= 0:
+        raise ValueError("benchmark.lightgbm tree sizes must be positive")
+    if int(lightgbm.n_jobs) <= 0 or int(lightgbm.n_estimators) <= 0:
+        raise ValueError("benchmark.lightgbm n_jobs/n_estimators must be positive")
+    for flag in ("deterministic", "force_col_wise"):
+        value = _field(lightgbm, f"benchmark.lightgbm.{flag}")
+        if type(value) is not bool:
+            raise TypeError(f"benchmark.lightgbm.{flag} must be a bool")
+    label_gain = _field(lightgbm, "benchmark.lightgbm.label_gain")
+    if not isinstance(label_gain, ListConfig) or not all(
+        type(v) is int for v in label_gain
+    ):
+        raise ValueError("benchmark.lightgbm.label_gain must be a list of ints")
+
+    mlflow = _field(b, "benchmark.mlflow")
+    if not isinstance(mlflow, DictConfig):
+        raise TypeError("benchmark.mlflow must be a mapping")
+    tracking_uri = _field(mlflow, "benchmark.mlflow.tracking_uri")
+    if type(tracking_uri) is not str or not tracking_uri.strip():
+        raise TypeError("benchmark.mlflow.tracking_uri must be a non-empty str")
+    experiment_name = _field(mlflow, "benchmark.mlflow.experiment_name")
+    if type(experiment_name) is not str or not experiment_name.strip():
+        raise TypeError(
+            "benchmark.mlflow.experiment_name must be a non-empty str"
+        )
+    artifact_location = mlflow.get("artifact_location", None)
+    if artifact_location is not None and (
+        type(artifact_location) is not str or not artifact_location.strip()
+    ):
+        raise TypeError(
+            "benchmark.mlflow.artifact_location must be a non-empty str or null"
+        )
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -395,6 +522,7 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
     if "model" in cfg:
         _validate_model(cfg)
     _validate_feature_experiment(cfg)
+    _validate_benchmark(cfg)
     return cfg
 
 
@@ -1064,6 +1192,45 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "benchmark" in cfg:
+        from src.benchmark.pipeline import run_benchmark
+
+        if args.stage == "evaluate":
+            bench_info = run_benchmark(cfg, None, stage="evaluate")
+        elif args.stage == "all":
+            prepared = prepare_dataset(cfg)
+            bench_info = run_benchmark(cfg, prepared, stage="all")
+        else:
+            raise ValueError(
+                "benchmark supports only --stage all or --stage evaluate"
+            )
+        print(
+            f"benchmark stage={args.stage} output={bench_info['output_dir']}"
+        )
+        print(f"selection: {bench_info.get('selection')}")
+        print("oof summary:")
+        for row in bench_info["records"]:
+            value = "null" if row["value"] is None else f"{row['value']:.8f}"
+            print(
+                f"  {row['protocol']} | {row['method']} | "
+                f"{row['metric']}@{row['k']} | value={value} | "
+                f"n_scored={row['n_scored']}/{row['n_total']}"
+            )
+        print(f"bootstrap comparisons: {len(bench_info['bootstrap'])}")
+        validation = bench_info.get("validation") or {}
+        if validation.get("records"):
+            print("validation (previously used slice):")
+            for row in validation["records"]:
+                value = (
+                    "null" if row["value"] is None else f"{row['value']:.8f}"
+                )
+                print(
+                    f"  {row['protocol']} | {row['method']} | "
+                    f"{row['metric']}@{row['k']} | value={value} | "
+                    f"n_scored={row['n_scored']}/{row['n_total']}"
+                )
+        return
 
     if "feature_experiment" in cfg:
         if args.stage == "rank":
