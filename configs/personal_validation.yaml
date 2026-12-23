@@ -1,0 +1,34 @@
+general:
+  seed: 42
+  debug: false
+personal:
+  output_root: outputs/personal
+  run_id: p12_als_validation_v1
+  history_days: 28
+  list_size: 100
+  chunk_size: 128
+  sources: [pop, recent_then_pop, novel_only_pop, als, hybrid, novel_als]
+  slices:
+    - slice_dir: outputs/retailrocket/personal/full/rr_personal_train_20150803_fix
+      split: train
+      cutoff_utc: "2015-08-03T00:00:00Z"
+    - slice_dir: outputs/retailrocket/personal/full/rr_personal_train_20150810_fix
+      split: train
+      cutoff_utc: "2015-08-10T00:00:00Z"
+    - slice_dir: outputs/retailrocket/personal/full/rr_personal_train_20150817_fix
+      split: train
+      cutoff_utc: "2015-08-17T00:00:00Z"
+    - slice_dir: outputs/retailrocket/personal/full/rr_personal_validation_20150824_fix
+      split: validation
+      cutoff_utc: "2015-08-24T00:00:00Z"
+  als:
+    factors: 32
+    regularization: 0.1
+    alpha: 1.0
+    iterations: 10
+    random_state: 42
+    num_threads: 2
+    use_cg: true
+  metrics:
+    ks: [10, 100]
+    min_label: 1

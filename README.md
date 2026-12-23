@@ -557,6 +557,48 @@ train должен закончиться к началу 24 августа, а 
 диагностику по отобранным запросам, сохраняя полную историю и каталог.
 Test закрыт; validation 2015-08-24 помечена как ранее использованная.
 
+## RetailRocket: персональные рекомендации (12a/12b)
+
+Профили `configs/personal_train.yaml` и `configs/personal_validation.yaml`
+изолированы от WANDS и этапа 11: они не импортируют `implicit` при запуске
+штатных профилей и переиспользуют сохранённые срезы `11-fix` через явный
+список `personal.slices` с датой, сплитом и путём. Настройка окружения для
+CPU-профиля (без обновления остальных зависимостей):
+
+```powershell
+python -m pip install --only-binary=:all: implicit==0.7.3
+python -m pip show implicit scipy threadpoolctl
+```
+
+На Windows проверен wheel `implicit-0.7.3-cp311-cp311-win_amd64.whl` при
+Python 3.11.18, NumPy 1.26.4, SciPy 1.17.1, Polars 2.2.0, CatBoost 1.2.7,
+threadpoolctl 3.8.0. Для WANDS этот профиль не требуется. Стадии
+`personal` можно запускать отдельно:
+
+```powershell
+python -m main --config configs/personal_train.yaml --stage all
+python -m main --config configs/personal_train.yaml --stage prepare
+python -m main --config configs/personal_train.yaml --stage als
+python -m main --config configs/personal_train.yaml --stage retrieve
+python -m main --config configs/personal_train.yaml --stage evaluate
+```
+
+Выходы: `outputs/personal/{full|debug}/{run_id}/{cutoff}_{split}/` —
+`als/` (users/items, факторы, CSR, metadata с хешами, версиями, временем и
+памятью), `candidates.parquet` (источники `pop`, `recent_then_pop`,
+`novel_only_pop`, `als`, `hybrid`, `novel_als`; происхождение, ранги,
+оценки, причина fallback), `metrics.json`, `per_request.parquet`,
+`summary.json` (включая подгруппы 1–2 и 3+ товаров истории, новые/повторные
+цели и парный bootstrap), `metadata.json`. ALS обучается только на
+`history_events.parquet`; `als`, `retrieve` и `features` не читают
+`judgments.parquet`. Гибрид: до 100 `recent`, затем до 50 новых ALS, затем
+добор `pop`, всего не более 100 уникальных товаров; вытеснение `recent`
+ради квоты ALS запрещено. Неизвестный пользователь или нулевая строка ALS
+явно помечаются `fallback_reason` и получают `pop`. Оценки разных
+источников не смешиваются: в кандидатах есть `score_type` и `origin_score`.
+Повторный `evaluate` и `apply` не переобучают ALS и CatBoost. Test закрыт;
+validation 2015-08-24 остаётся ранее использованной.
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

@@ -1072,6 +1072,115 @@ def _validate_retailrocket(root: DictConfig) -> None:
     task_parameters(root)  # проверяем split и весь горизонт до чтения данных
 
 
+def _validate_personal(root: DictConfig) -> None:
+    if "personal" not in root:
+        return
+    if "retailrocket" in root:
+        raise ValueError("personal profile cannot contain retailrocket section")
+    _validate_general(root)
+    from src.personal.pipeline import ALLOWED_SOURCES
+    from src.retailrocket.io import parse_cutoff
+
+    p = _section(root, "personal")
+    for name in ("output_root",):
+        value = _field(p, f"personal.{name}")
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"personal.{name} must be a non-empty str")
+    run_id = _field(p, "personal.run_id")
+    if (
+        type(run_id) is not str
+        or not run_id
+        or run_id in (".", "..")
+        or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
+    ):
+        raise ValueError("personal.run_id must be a safe single path component")
+    for name in ("history_days", "list_size", "chunk_size"):
+        value = _field(p, f"personal.{name}")
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"personal.{name} must be a positive int")
+    if int(p.list_size) > 100:
+        raise ValueError("personal.list_size must be <= 100")
+    sources = _field(p, "personal.sources")
+    if not isinstance(sources, ListConfig) or len(sources) == 0:
+        raise ValueError("personal.sources must be a non-empty list")
+    seen = set()
+    for source in sources:
+        if source not in ALLOWED_SOURCES:
+            raise ValueError(f"unsupported personal source {source!r}")
+        if source in seen:
+            raise ValueError(f"duplicate personal source {source!r}")
+        seen.add(source)
+    if "recent_then_pop" not in seen or "hybrid" not in seen:
+        raise ValueError("personal.sources must include recent_then_pop and hybrid")
+    slices = _field(p, "personal.slices")
+    if not isinstance(slices, ListConfig) or len(slices) == 0:
+        raise ValueError("personal.slices must be a non-empty list")
+    tags = set()
+    cutoffs = set()
+    for item in slices:
+        if not isinstance(item, DictConfig):
+            raise TypeError("personal.slices entries must be mappings")
+        slice_dir = item.get("slice_dir")
+        if type(slice_dir) is not str or not slice_dir.strip():
+            raise TypeError("personal.slices.slice_dir must be a non-empty str")
+        split = item.get("split")
+        if split not in ("train", "validation"):
+            raise ValueError("personal.slices.split must be train or validation")
+        cutoff = item.get("cutoff_utc")
+        parsed = parse_cutoff(str(cutoff))
+        tag = item.get("tag")
+        if tag is None:
+            tag = f"{str(cutoff)[:10]}_{split}"
+        if type(tag) is not str or not re.fullmatch(r"[A-Za-z0-9._-]+", tag):
+            raise ValueError("personal.slices.tag must be a safe path component")
+        if tag in tags:
+            raise ValueError(f"duplicate personal slice tag {tag!r}")
+        if (split, parsed) in cutoffs:
+            raise ValueError("duplicate personal slice split/cutoff")
+        tags.add(tag)
+        cutoffs.add((split, parsed))
+    als = _field(p, "personal.als")
+    if not isinstance(als, DictConfig):
+        raise TypeError("personal.als must be a mapping")
+    for name in ("factors", "iterations", "random_state", "num_threads"):
+        value = als.get(name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"personal.als.{name} must be a positive int")
+    for name in ("regularization", "alpha"):
+        value = als.get(name)
+        if not _is_number(value) or not math.isfinite(float(value)) or float(value) < 0:
+            raise ValueError(f"personal.als.{name} must be finite and >= 0")
+    if type(als.get("use_cg")) is not bool:
+        raise ValueError("personal.als.use_cg must be a bool")
+    metrics = _field(p, "personal.metrics")
+    if not isinstance(metrics, DictConfig):
+        raise TypeError("personal.metrics must be a mapping")
+    ks = metrics.get("ks")
+    if not isinstance(ks, ListConfig) or len(ks) == 0:
+        raise ValueError("personal.metrics.ks must be a non-empty list")
+    if not {10, 100}.issubset(set(ks)):
+        raise ValueError("personal.metrics.ks must include 10 and 100")
+    if metrics.get("min_label") != 1:
+        raise ValueError("personal.metrics.min_label must be 1")
+    if "model" in p:
+        model = p.model
+        if not isinstance(model, DictConfig):
+            raise TypeError("personal.model must be a mapping")
+        if model.get("loss_function") != "QuerySoftMax":
+            raise ValueError("personal.model.loss_function must be 'QuerySoftMax'")
+        if model.get("task_type") != "CPU":
+            raise ValueError("personal.model.task_type must be 'CPU'")
+        for name in ("iterations", "depth", "thread_count"):
+            value = model.get(name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"personal.model.{name} must be a positive int")
+        lr = model.get("learning_rate")
+        if not _is_number(lr) or not math.isfinite(float(lr)) or float(lr) <= 0:
+            raise ValueError("personal.model.learning_rate must be finite and > 0")
+        if type(model.get("random_seed")) is not int:
+            raise ValueError("personal.model.random_seed must be an int")
+
+
 def load_config(path: str | Path = "config.yaml") -> DictConfig:
     """Загрузить и провалидировать YAML-конфиг (используется и в тестах)."""
     cfg = OmegaConf.load(path)
@@ -1079,6 +1188,9 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
     if "retailrocket" in cfg:
         _validate_retailrocket(cfg)
+        return cfg
+    if "personal" in cfg:
+        _validate_personal(cfg)
         return cfg
     _validate_general(cfg)
     _validate_data(cfg)
@@ -1752,6 +1864,8 @@ def parse_args(argv=None):
             "apply",
             "sample",
             "evaluate",
+            "als",
+            "features",
             "all",
         ],
         default="all",
@@ -1773,6 +1887,24 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "personal" in cfg:
+        from src.personal.pipeline import PERSONAL_STAGES, run_personal
+
+        if args.stage not in PERSONAL_STAGES:
+            raise ValueError(
+                f"personal supports --stage {'/'.join(PERSONAL_STAGES)}"
+            )
+        info = run_personal(cfg, stage=args.stage)
+        meta = info["metadata"]
+        print(
+            f"personal stage={args.stage} output={info['output_dir']} "
+            f"test_used={meta.get('test_used')}"
+        )
+        for key, value in meta.get("timings", {}).items():
+            if isinstance(value, (int, float)):
+                print(f"  {key}={value:.3f}")
+        return
 
     if "retailrocket" in cfg:
         from src.retailrocket.pipeline import run_retailrocket
