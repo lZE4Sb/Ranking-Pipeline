@@ -559,3 +559,18 @@ def test_integration_wands_ranker_reference(tmp_path):
     assert counts["improved"] == 37
     assert counts["unchanged"] == 34
     assert counts["degraded"] == 25
+
+
+def test_schema_error_preserves_previous_model(tmp_path):
+    artifact, experiment = _tiny_artifact(tmp_path)
+    path = artifact / "model.cbm"
+    before = path.read_bytes()
+
+    class ShouldNotSave:
+        def save_model(self, target):
+            pytest.fail("save_model before schema check")
+
+    invalid = dict(experiment, model=ShouldNotSave(), feature_names=["label"])
+    with pytest.raises(ValueError, match="registered schema"):
+        save_ranker_run(invalid, None, artifact)
+    assert path.read_bytes() == before

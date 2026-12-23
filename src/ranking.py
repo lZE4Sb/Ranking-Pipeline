@@ -319,10 +319,6 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
     model = experiment["model"]
     paths: dict[str, Path] = {}
 
-    model_path = output_dir / "model.cbm"
-    model.save_model(str(model_path))
-    paths["model"] = model_path
-
     schema_version = str(
         experiment.get("feature_schema_version", FEATURE_SCHEMA_VERSION_V1)
     )
@@ -333,6 +329,12 @@ def save_ranker_run(experiment: dict, cfg, output_dir: str | Path) -> dict[str, 
             "feature_names do not match registered schema "
             f"{schema_version}: expected {expected_columns}, got {feature_names}"
         )
+    if tuple(model.feature_names_) != feature_names:
+        raise ValueError("model feature names mismatch before saving")
+    model_path = output_dir / "model.cbm"
+    model.save_model(str(model_path))
+    paths["model"] = model_path
+
     feature_schema = {
         "feature_names": list(feature_names),
         "tokenization_scheme": TOKENIZATION_SCHEME,

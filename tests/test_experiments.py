@@ -255,3 +255,80 @@ def test_integration_wands_v1_v2_pilot_numbers(tmp_path):
     assert values[("full_catalog", "v2", "mrr", 10)] == pytest.approx(0.542763, abs=1e-6)
     assert values[("full_catalog", "v1", "judged", 10)] == pytest.approx(0.744792, abs=1e-6)
     assert values[("full_catalog", "v2", "judged", 10)] == pytest.approx(0.714583, abs=1e-6)
+
+
+def test_feature_all_preserves_existing_directory(tmp_path):
+    cfg = _tiny_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    root = tmp_path / "existing"
+    root.mkdir()
+    note = root / "notes.txt"
+    note.write_text("manual", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        run_feature_experiment(cfg, prepared, output_dir=root)
+    assert note.read_text(encoding="utf-8") == "manual"
+
+
+def test_feature_all_requires_matching_prepared(tmp_path):
+    cfg = _tiny_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    cfg.general.debug = True
+    with pytest.raises(ValueError, match="debug"):
+        run_feature_experiment(cfg, prepared)
+
+
+def test_wrong_whole_model_bundle_rejected(tmp_path):
+    import shutil
+
+    cfg = _tiny_cfg(tmp_path)
+    prepared = prepare_dataset(cfg)
+    root = run_feature_experiment(cfg, prepared)["output_dir"]
+    donor_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    donor_cfg.model.iterations = 3
+    donor = run_feature_experiment(donor_cfg, prepared, output_dir=tmp_path / "donor")["output_dir"]
+    original = (root / "comparison_summary.json").read_bytes()
+    for name in ("model.cbm", "config.yaml", "metadata.json", "feature_schema.json"):
+        shutil.copyfile(donor / "v2" / name, root / "v2" / name)
+    with pytest.raises(ValueError, match="artifact v2"):
+        run_feature_experiment(cfg, stage="rank")
+    assert (root / "comparison_summary.json").read_bytes() == original
+
+
+def test_saved_candidates_without_judgments_or_index(tmp_path, monkeypatch):
+    from src.experiments import predict_saved_candidates
+
+    cfg = _tiny_cfg(tmp_path)
+    root = run_feature_experiment(cfg, prepare_dataset(cfg))["output_dir"]
+    for name in ("validation_judgments.parquet", "judged_pool_bm25_scores.parquet"):
+        (root / name).rename(tmp_path / name)
+    cfg.data.raw_dir = str(tmp_path / "absent")
+    cfg.data.processed_dir = str(tmp_path / "absent")
+    monkeypatch.setattr("src.experiments.build_index", lambda *args: pytest.fail("index"))
+    monkeypatch.setattr("src.experiments.fit_catboost_ranker", lambda *args: pytest.fail("fit"))
+    predictions = predict_saved_candidates(cfg)
+    for version in ("v1", "v2"):
+        saved = pl.read_parquet(root / version / "predictions_candidates.parquet")
+        assert predictions[version].equals(saved)
+
+
+def test_rank_refuses_changed_split_settings(tmp_path):
+    cfg = _tiny_cfg(tmp_path)
+    run_feature_experiment(cfg, prepare_dataset(cfg))
+    cfg.data.split.train_fraction = 0.5
+    cfg.data.split.validation_fraction = 0.3
+    with pytest.raises(ValueError, match="split configuration"):
+        run_feature_experiment(cfg, stage="rank")
+
+
+def test_bm25_float32_overflow_rejected():
+    keys = pl.DataFrame({"request_id": ["q"], "item_id": ["i"]})
+    with pytest.raises(ValueError, match="Float32"):
+        add_bm25_score(keys, keys.with_columns(pl.lit(1e100).alias("score")))
+
+
+def test_feature_single_version_has_no_spurious_comparison(tmp_path):
+    cfg = _tiny_cfg(tmp_path)
+    cfg.feature_experiment.versions = ["v1"]
+    result = run_feature_experiment(cfg, prepare_dataset(cfg))
+    assert result["differences"] == {}
+    assert {row["method"] for row in result["records"]} == {"bm25", "v1"}

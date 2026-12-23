@@ -9,6 +9,8 @@ import os
 import shutil
 import tempfile
 import time
+import warnings
+from importlib.metadata import version as package_version
 from pathlib import Path
 
 import numpy as np
@@ -142,6 +144,7 @@ def _library_versions() -> dict:
         "python": __import__("platform").python_version(),
         "numpy": np.__version__,
         "polars": pl.__version__,
+        "bm25s": package_version("bm25s"),
     }
     try:
         import catboost
@@ -157,22 +160,18 @@ def _staging_dir(parent: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix=".staging-", dir=parent))
 
 
+def _require_new_run(root: Path) -> None:
+    if root.is_symlink() or root.exists():
+        raise FileExistsError(
+            f"Feature experiment output already exists: {root}. "
+            "Choose a new run_id for all or use --stage rank."
+        )
+
+
 def _publish_root(staging: Path, root: Path) -> None:
-    root.parent.mkdir(parents=True, exist_ok=True)
-    backup = None
-    if root.exists():
-        backup = root.parent / f".backup-{root.name}-{os.getpid()}"
-        if backup.exists():
-            shutil.rmtree(backup)
-        os.replace(root, backup)
-    try:
-        os.replace(staging, root)
-    except BaseException:
-        if backup is not None and backup.exists() and not root.exists():
-            os.replace(backup, root)
-        raise
-    if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+    # Не заменяем каталог пользователя или более ранний эксперимент.
+    _require_new_run(root)
+    staging.rename(root)
 
 
 def _publish_updates(staging: Path, root: Path) -> None:
@@ -188,6 +187,9 @@ def _publish_updates(staging: Path, root: Path) -> None:
             dst = root / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             saved = backup / rel
+            if (dst.is_symlink() or dst.parent.resolve() != root.resolve() / rel.parent
+                    or (dst.exists() and not dst.is_file())):
+                raise FileExistsError(f"Unexpected output path: {dst}")
             if dst.exists():
                 saved.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(dst, saved)
@@ -230,6 +232,8 @@ def build_features_for_schema(
     if bm25_scores is not None:
         scores = bm25_scores
     elif index is not None:
+        if index.catalog_sha256 != catalog_sha256(catalog):
+            raise ValueError("BM25 index does not match the supplied catalog")
         scores = score_pairs(index, requests, keys)
     else:
         raise ValueError(
@@ -314,8 +318,8 @@ def _build_differences(
 ) -> tuple[pl.DataFrame, dict]:
     rows: list[dict] = []
     summary: dict[str, dict] = {}
-    if per_request.height == 0:
-        return pl.DataFrame(), summary
+    if per_request.height == 0 or not set(methods).issubset(set(per_request["method"])):
+        return pl.DataFrame(schema={"request_id": pl.String, "direction_v2_vs_v1": pl.String}), summary
     for (protocol, metric, k), group in per_request.group_by(
         ["protocol", "metric", "k"], maintain_order=True
     ):
@@ -414,7 +418,9 @@ def _write_artifact_files(
     return metadata
 
 
-def _validate_saved_inputs(cfg, metadata: dict, root: Path) -> dict:
+def _validate_saved_inputs(cfg, metadata: dict, root: Path, *, candidates_only=False) -> dict:
+    if metadata.get("source_mode") != cfg.data.get("source_mode", "pinned"):
+        raise ValueError("feature experiment source_mode differs from config")
     if bool(metadata.get("debug")) != bool(cfg.general.debug):
         raise ValueError("feature experiment debug mode differs from config")
     if int(metadata.get("split_seed")) != int(cfg.general.seed):
@@ -475,6 +481,9 @@ def _validate_saved_inputs(cfg, metadata: dict, root: Path) -> dict:
             "validation_judgments_sha256",
         ),
     }
+    if candidates_only:
+        files.pop("judged_pool_bm25_scores")
+        files.pop("validation_judgments")
     loaded: dict[str, pl.DataFrame] = {}
     for name, (path, cols, key) in files.items():
         if not path.exists():
@@ -490,10 +499,20 @@ def _validate_saved_inputs(cfg, metadata: dict, root: Path) -> dict:
 def _load_and_check_versions(cfg, metadata: dict, root: Path) -> dict:
     versions = [str(v) for v in cfg.feature_experiment.versions]
     loaded = {}
+    manifest = metadata.get("artifact_manifest")
+    if manifest is None:
+        if metadata.get("format_version") is not None:
+            raise ValueError("Missing feature experiment artifact manifest")
+        warnings.warn("Legacy feature run without root artifact hashes. "
+                      "Rebuild with a fresh run_id for strict verification.", RuntimeWarning)
     for version in versions:
         artifact_dir = root / version
         if not (artifact_dir / "metadata.json").exists():
             raise FileNotFoundError(f"Нет артефакта версии {version}: {artifact_dir}")
+        if manifest is not None:
+            expected = manifest.get(version)
+            if not expected or expected.get("metadata_sha256") != _sha256_file(artifact_dir / "metadata.json"):
+                raise ValueError(f"artifact {version} metadata differs from run manifest")
         ranker = load_ranker_run(artifact_dir)
         expected_ver = schema_version(version)
         if ranker.feature_schema_version != expected_ver:
@@ -506,6 +525,17 @@ def _load_and_check_versions(cfg, metadata: dict, root: Path) -> dict:
         if ranker.tokenization_scheme != TOKENIZATION_SCHEME:
             raise ValueError(f"artifact {version} tokenization scheme mismatch")
         am = ranker.metadata
+        if manifest is not None and am.get("artifact_sha256") != expected.get("files"):
+            raise ValueError(f"artifact {version} checksums differ from run manifest")
+        if am.get("feature_version") != version:
+            raise ValueError(f"artifact {version} version mismatch")
+        for field in ("run_id", "model_config", "source_mode", "raw_fingerprint",
+                      "retrieval", "requests_sha256", "catalog_texts_sha256",
+                      "candidates_sha256", "validation_judgments_sha256", "judged_pool_bm25_sha256"):
+            if am.get(field) != metadata.get(field):
+                raise ValueError(f"artifact {version} {field} mismatch")
+        if ranker.config.get("data", {}).get("split") != OmegaConf.to_container(cfg.data.split, resolve=True):
+            raise ValueError(f"artifact {version} split configuration mismatch")
         if am.get("split_id") != metadata.get("split_id") or bool(
             am.get("debug")
         ) != bool(metadata.get("debug")):
@@ -517,6 +547,21 @@ def _load_and_check_versions(cfg, metadata: dict, root: Path) -> dict:
                 raise ValueError("artifact v2 BM25 settings differ from saved run")
         loaded[version] = ranker
     return loaded
+
+
+def predict_saved_candidates(cfg, output_dir: str | Path | None = None) -> dict[str, pl.DataFrame]:
+    """Прогнозы по сохранённым кандидатам без разметки, индекса и записи отчёта."""
+    root = Path(output_dir) if output_dir is not None else experiment_output_dir(cfg, cfg.general.debug)
+    metadata = _read_json(root / "metadata.json")
+    frames = _validate_saved_inputs(cfg, metadata, root, candidates_only=True)
+    models = _load_and_check_versions(cfg, metadata, root)
+    candidates = frames["candidates"]
+    base = build_features(candidates.select(KEYS), frames["requests"], frames["catalog_texts"])
+    scores = candidates.select(*KEYS, pl.col("source_score").alias("score"))
+    return {
+        version: predict_loaded_ranker(model, base if version == "v1" else add_bm25_score(base, scores))
+        for version, model in models.items()
+    }
 
 
 def _prepare_features_for_all(
@@ -699,6 +744,9 @@ def run_feature_experiment(
         raise ValueError(
             f"feature experiment stage must be one of {EXPERIMENT_STAGES}, got {stage!r}"
         )
+    from main import _check_prepared_consistency, _validate_feature_experiment
+
+    _validate_feature_experiment(cfg)
     debug = bool(cfg.general.debug)
     root = (
         Path(output_dir)
@@ -742,10 +790,8 @@ def run_feature_experiment(
 
     if prepared is None:
         raise ValueError("stage all requires prepared dataset")
-    if (root / "metadata.json").exists():
-        old_meta = _read_json(root / "metadata.json")
-        if old_meta.get("custom_run"):
-            raise FileExistsError("Refusing to overwrite custom feature experiment")
+    _require_new_run(root)
+    _check_prepared_consistency(cfg, prepared)
     staging = _staging_dir(root.parent)
     try:
         # ----- retrieve + save inputs -----
@@ -859,6 +905,7 @@ def run_feature_experiment(
             JUDGED_SCORE_COLUMNS
         ).sort(KEYS)
         training_stats_all = {}
+        artifact_manifest = {}
         loaded_versions = {}
         for version in versions:
             cols = list(schema_columns(version))
@@ -901,6 +948,10 @@ def run_feature_experiment(
             version_metadata = _write_artifact_files(
                 version_dir, model, cols, schema_version(version), cfg, version_metadata
             )
+            artifact_manifest[version] = {
+                "metadata_sha256": _sha256_file(version_dir / "metadata.json"),
+                "files": version_metadata["artifact_sha256"],
+            }
             loaded_versions[version] = load_ranker_run(version_dir)
             training_stats_all[version] = version_metadata["training_stats"]
 
@@ -923,6 +974,8 @@ def run_feature_experiment(
         timings = dict(final_metadata["timings"])
         timings["rank_sec"] = rank_sec
         final_metadata["timings"] = timings
+        final_metadata["format_version"] = 2
+        final_metadata["artifact_manifest"] = artifact_manifest
         final_metadata["training_stats"] = training_stats_all
         matrix_sizes = {
             "train_raw_v1": [

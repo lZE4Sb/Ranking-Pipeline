@@ -95,6 +95,8 @@ def add_bm25_score(
     score_frame = bm25_scores.select(
         [*KEYS, pl.col("score").cast(pl.Float32).alias("bm25_score")]
     )
+    if not score_frame["bm25_score"].is_finite().all():
+        raise ValueError("bm25_score is not finite after Float32 conversion")
     result = features.join(score_frame, on=KEYS, how="left")
     if result.height != features.height or result["bm25_score"].null_count() > 0:
         raise ValueError("1:1 bm25_score join failed")
