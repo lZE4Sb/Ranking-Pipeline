@@ -760,6 +760,7 @@ def _reproduce_wands_saved(
         method = right_stored["method"]
         reference = "dense"
         boot = right_stored["run"].bootstrap.get("comparisons", [])
+        checked = 0
         for metric, k in (("recall", 10), ("recall", 100), ("mrr", 10), ("judged", 10)):
             key = ("recall_10" if metric == "recall" and k == 10 else
                    "recall_100" if metric == "recall" else
@@ -779,17 +780,18 @@ def _reproduce_wands_saved(
             _require(abs(float(comparisons[key]["low"]) - float(rec["ci_low"])) <= 1e-12
                      and abs(float(comparisons[key]["high"]) - float(rec["ci_high"])) <= 1e-12,
                      f"saved WANDS rerank CI differs: {metric}@{k}")
-        return "wands_rerank_ce20_vs_dense"
+            checked += 1
+        return "wands_rerank_ce20_vs_dense" if checked else None
     if left_stored["reader"] == "wands_hybrid":
         if {left_stored["method"], right_stored["method"]} != {"bm25", "dense"}:
             return None
         method = "dense" if right_stored["method"] == "dense" else "bm25"
         reference = "bm25" if method == "dense" else "dense"
         # Ориентация сохраняется: right - left.
-        sign = 1.0
         if left_stored["method"] != reference:
             return None
         boot = left_stored["run"].bootstrap.get("comparisons", [])
+        checked = 0
         for metric, k in (("recall", 10), ("recall", 100), ("mrr", 10), ("judged", 10)):
             key = ("recall_10" if metric == "recall" and k == 10 else
                    "recall_100" if metric == "recall" else
@@ -811,7 +813,8 @@ def _reproduce_wands_saved(
             if "n_common" in rec:
                 _require(int(rec["n_common"]) == int(comparisons[key]["n_pairs"]),
                          f"saved WANDS n_common differs: {metric}@{k}")
-        return "wands_hybrid_dense_vs_bm25"
+            checked += 1
+        return "wands_hybrid_dense_vs_bm25" if checked else None
     if left_stored["reader"] == "wands_rerank":
         if not (left_stored["source"] == "dense" and right_stored["source"] == "dense"):
             return None
@@ -820,6 +823,7 @@ def _reproduce_wands_saved(
         if reference != "dense":
             return None
         boot = left_stored["run"].bootstrap.get("comparisons", [])
+        checked = 0
         for metric, k in (("recall", 10), ("recall", 100), ("mrr", 10), ("judged", 10)):
             key = ("recall_10" if metric == "recall" and k == 10 else
                    "recall_100" if metric == "recall" else
@@ -839,8 +843,42 @@ def _reproduce_wands_saved(
             _require(abs(float(comparisons[key]["low"]) - float(rec["ci_low"])) <= 1e-12
                      and abs(float(comparisons[key]["high"]) - float(rec["ci_high"])) <= 1e-12,
                      f"saved WANDS rerank CI differs: {metric}@{k}")
-        return "wands_rerank_ce20_vs_dense"
+            checked += 1
+        return "wands_rerank_ce20_vs_dense" if checked else None
     return None
+
+
+def _input_roots(chains: dict) -> list[Path]:
+    roots: set[Path] = set()
+    for chain in chains.values():
+        roots.add(Path(chain["run_dir"]))
+        if chain.get("hybrid_run_dir"):
+            roots.add(Path(chain["hybrid_run_dir"]))
+        if chain["reader"] == "wands_rerank":
+            meta_path = Path(chain["run_dir"]) / "metadata.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    ref = meta.get("hybrid_reference", {}).get("benchmark_run")
+                    if ref:
+                        roots.add(Path(str(ref).replace("\\", "/")))
+                except Exception:
+                    pass
+    return sorted(roots)
+
+
+def _snapshot_tree(roots: list[Path]) -> dict[str, dict]:
+    snapshot: dict[str, dict] = {}
+    for root in sorted({Path(r).resolve() for r in roots}):
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                snapshot[str(path)] = {
+                    "size": path.stat().st_size,
+                    "sha256": sha256_file(path),
+                }
+    return snapshot
 
 
 def _stage_costs(chains_meta: dict, cache: InputCache) -> dict:
@@ -917,6 +955,18 @@ def _render_report(rows: list[dict], comparisons: list[dict], manifest: dict) ->
                 f"| {r['chain']} | {fmt(r['recall_10'])} | {fmt(r['recall_100'])} | "
                 f"{fmt(r['mrr_10'])} | {fmt(r['judged_10'])} | {r['n_scored']} |"
             )
+    for c in sorted(comparisons, key=lambda x: (x["date"], x["pair"])):
+        if c["task"] != "search" or c["availability"] != "ok":
+            continue
+        j = (c.get("metrics") or {}).get("judged_10")
+        if j and j.get("n_left_scored") != j.get("n_right_scored"):
+            lines += [
+                "",
+                f"WANDS judged@10 для `{c['pair']}`: scored слева/справа "
+                f"{j.get('n_left_scored')}/{j.get('n_right_scored')}; парное сравнение "
+                f"идёт по пересечению {j.get('n_pairs')} scored-запросов, поэтому "
+                "denominators различаются и указаны явно.",
+            ]
     lines += ["", "## Парные изменения (right − left)", "",
               "| Benchmark | Пара | Дата | Метрика | Δ | 95% CI | W/T/L | n_pairs |",
               "|---|---|---|---|---:|---|---|---:|"]
@@ -1031,8 +1081,12 @@ def _write_outputs(
         "per_request.parquet": {"rows": int(compact.height)},
         "report.md": {"bytes": (staging / "report.md").stat().st_size},
     }
-    manifest["input_unchanged"] = True
-    manifest["results_sorted"] = True
+    row_key = lambda r: (r["task"], r["date"], r["protocol"], r["chain"])
+    comparison_key = lambda c: (c["task"], c["date"], c["pair"], c["benchmark"])
+    manifest["results_sorted"] = (
+        sorted_rows == sorted(sorted_rows, key=row_key)
+        and sorted_comparisons == sorted(sorted_comparisons, key=comparison_key)
+    )
     (staging / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True),
         encoding="utf-8",
@@ -1051,6 +1105,10 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
     # Загрузка и проверка входов кешируются; время чтения учитывается отдельно.
     chains = normalized["chains"]
     pairs = normalized["pairs"]
+    input_roots = _input_roots(chains)
+    t_snap = time.perf_counter()
+    before_inputs = _snapshot_tree(input_roots)
+    cache.timings["read_check_sec"] += time.perf_counter() - t_snap
     rows, per_frames, breakdown_map, stored_map = [], [], {}, {}
     chain_read = {}
     for name in sorted(chains):
@@ -1096,6 +1154,7 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
     t_after_read = time.perf_counter()
     comparisons = []
     reproduction = []
+    explanation_sec = 0.0
     for pair in pairs:
         left_chain = chains[pair["left"]]
         right_chain = chains[pair["right"]]
@@ -1140,7 +1199,9 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
             left_stored = stored_map[(pair["left"], date)]
             right_stored = stored_map[(pair["right"], date)]
             if pair["fixed_candidates"]:
+                t_exp = time.perf_counter()
                 _check_fixed_candidates(left_stored, right_stored, cache)
+                explanation_sec += time.perf_counter() - t_exp
             if left_row["reader"] == "personal":
                 metrics = _compare_wide_personal(
                     wide_index[(pair["left"], date)],
@@ -1166,7 +1227,9 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
                     seed=normalized["bootstrap_seed"],
                 )
             entry["metrics"] = metrics
+            t_exp = time.perf_counter()
             entry["explanation"] = _pair_explanation(left_stored, right_stored, cache)
+            explanation_sec += time.perf_counter() - t_exp
             rep = (
                 _reproduce_personal_saved(metrics, left_stored, right_stored)
                 if left_row["reader"] == "personal"
@@ -1223,6 +1286,17 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
             } if "features" in meta else {},
             "note": "timings are shared across sources; per-chain attribution not measured",
         }
+    t_snap = time.perf_counter()
+    after_inputs = _snapshot_tree(input_roots)
+    cache.timings["read_check_sec"] += time.perf_counter() - t_snap
+    if before_inputs != after_inputs:
+        changed = sorted(
+            key for key in set(before_inputs) | set(after_inputs)
+            if before_inputs.get(key) != after_inputs.get(key)
+        )
+        raise ArtifactError(
+            "input files changed during comparison: " + ", ".join(changed[:5])
+        )
     t_compare_done = time.perf_counter()
     manifest = {
         "tool": "ranking-pipeline compare",
@@ -1243,6 +1317,9 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
             "bootstrap_seed": normalized["bootstrap_seed"],
             "directions": "delta = right - left",
         },
+        "inputs_unchanged": True,
+        "input_unchanged": True,
+        "input_files_snapshotted": len(before_inputs),
         "cost_notes": [
             "Personal: ALS fit/serialize и retrieve/evaluate измерены общими этапами; "
             "общий retrieve на шесть источников не приписывается отдельным цепочкам.",
@@ -1251,9 +1328,15 @@ def run_compare(cfg, *, stage: str = "compare", output_dir: str | Path | None = 
             "измерение одиночных train-запросов.",
             "WANDS CE: score_sec/rerank_sec общие для источников и глубин; "
             "отдельного измерения dense:N=20 нет.",
+            "WANDS judged@10: denominators BM25/dense различаются (286/288 scored); "
+            "парное сравнение judged@10 идёт по пересечению scored-запросов.",
+            "read_check_sec включает чтение/проверки входов и SHA-256 снимков до/после; "
+            "разбор кандидатов для объяснений и fixed-check учитывается в explanation_sec "
+            "и входит в compare_write_sec.",
         ],
         "timings": {
             "read_check_sec": float(cache.timings["read_check_sec"]),
+            "explanation_sec": float(explanation_sec),
             "compare_write_sec": float(t_compare_done - t_after_read),
             "total_sec": float(time.perf_counter() - t_start),
             "files_hashed": int(cache.timings["files_hashed"]),
