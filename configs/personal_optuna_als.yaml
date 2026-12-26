@@ -1,0 +1,45 @@
+general:
+  seed: 42
+  debug: true
+personal_optuna:
+  output_root: outputs/optuna
+  trial_output_root: outputs/optuna/trials
+  run_id: p13b_als_debug_v1
+  history_days: 28
+  list_size: 100
+  chunk_size: 128
+  sources: [recent_then_pop, novel_only_pop, hybrid, novel_als]
+  metrics:
+    ks: [10, 100]
+    min_label: 1
+  slices:
+    - slice_dir: outputs/retailrocket/personal/debug/rr_personal_train_20150803_dbg13b
+      split: train
+      cutoff_utc: "2015-08-03T00:00:00Z"
+    - slice_dir: outputs/retailrocket/personal/debug/rr_personal_train_20150810_dbg13b
+      split: train
+      cutoff_utc: "2015-08-10T00:00:00Z"
+    - slice_dir: outputs/retailrocket/personal/debug/rr_personal_train_20150817_dbg13b
+      split: train
+      cutoff_utc: "2015-08-17T00:00:00Z"
+  baseline:
+    factors: 32
+    regularization: 0.1
+    alpha: 1.0
+    iterations: 10
+    random_state: 42
+    num_threads: 2
+    use_cg: true
+  experiment:
+    n_trials: 6
+    timeout_sec: 1200
+    sampler_seed: 42
+    objective_metric: hybrid_recall_100
+    objective_dates: ["2015-08-10", "2015-08-17"]
+    search_space:
+      factors: [16, 32, 64]
+      regularization:
+        low: 0.01
+        high: 0.5
+        log: true
+      iterations: [5, 10, 15]

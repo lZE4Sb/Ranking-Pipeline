@@ -662,6 +662,34 @@ personal и CE-скоринга не приписывается отдельны
 «нет отдельного измерения».
 
 
+## 13b: переиспользование стадий и Optuna ALS
+
+Для нового personal-запуска можно указать `personal.reuse_from: путь_к_запуску_формата_2`.
+Если конфигурация ALS/retrieval/features и срезы совпадают с родительским запуском
+(меняется только модель или `run_id`), стадии `als`, `retrieve` и `features`
+копируются с проверкой SHA-256 и не пересчитываются; новые `rank/apply/evaluate`
+используют их как upstream. В metadata сохраняется блок `reuse` с `from_run_id`,
+`from_metadata_sha256` и хешами файлов. При несовпадении конфигурации или подмене
+любого reused-файла запуск отклоняется.
+
+Узкий Optuna-эксперимент по ALS (13b) лежит в `configs/personal_optuna_als.yaml`
+и запускается отдельной стадией:
+
+```powershell
+python -m main --config configs/personal_optuna_als.yaml --stage optuna
+```
+
+Эксперимент работает на подготовленных debug-срезах 03/10/17 августа при том же
+seed и полной истории/индексе; objective — среднее `hybrid` Recall@100 по датам
+10.08 и 17.08 (03.08 — справочная дата), validation 24.08 и test не используются.
+Бюджет ограничен `n_trials` и `timeout_sec`; baseline ALS оценивается отдельно,
+лучший trial сравнивается с baseline парным bootstrap 10000/seed 42. Результаты
+публикуются в `outputs/optuna/{run_id}/`: `experiment.json`, `trials.csv`,
+`report.md`, `manifest.json`; trial-артефакты — в `outputs/optuna/trials/{run_id}/`.
+Нужна optional-зависимость `optuna==5.1.0` (`pip install --only-binary=:all: optuna`),
+которая импортируется только в стадии `optuna`.
+
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

@@ -1086,6 +1086,10 @@ def _validate_personal(root: DictConfig) -> None:
         or not re.fullmatch(r"[A-Za-z0-9._-]+", run_id)
     ):
         raise ValueError("personal.run_id must be a safe single path component")
+    reuse_from = p.get("reuse_from")
+    if reuse_from is not None:
+        if type(reuse_from) is not str or not reuse_from.strip():
+            raise TypeError("personal.reuse_from must be a non-empty str or null")
     for name in ("history_days", "list_size", "chunk_size"):
         value = _field(p, f"personal.{name}")
         if type(value) is not int or value <= 0:
@@ -1180,6 +1184,14 @@ def _validate_personal(root: DictConfig) -> None:
             raise ValueError("personal.model.random_seed must be an int")
 
 
+def _validate_personal_optuna(root: DictConfig) -> None:
+    if "personal_optuna" not in root:
+        return
+    from src.personal.optuna import validate_personal_optuna_config
+
+    validate_personal_optuna_config(root)
+
+
 def _validate_compare(root: DictConfig) -> None:
     if "compare" not in root:
         return
@@ -1195,6 +1207,9 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         raise TypeError(f"config root must be a mapping, got {type(cfg).__name__}")
     if "compare" in cfg:
         _validate_compare(cfg)
+        return cfg
+    if "personal_optuna" in cfg:
+        _validate_personal_optuna(cfg)
         return cfg
     if "retailrocket" in cfg:
         _validate_retailrocket(cfg)
@@ -1882,6 +1897,7 @@ def parse_args(argv=None):
             "als",
             "features",
             "compare",
+            "optuna",
             "all",
         ],
         default="all",
@@ -1903,6 +1919,20 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "personal_optuna" in cfg:
+        from src.personal.optuna import run_personal_optuna
+
+        if args.stage != "optuna":
+            raise ValueError("personal_optuna profile supports only --stage optuna")
+        info = run_personal_optuna(cfg, stage=args.stage)
+        print(
+            f"personal_optuna stage={args.stage} output={info['output_dir']} "
+            f"best={info['summary']['best_objective']:.6f} "
+            f"baseline={info['summary']['baseline_objective']:.6f} "
+            f"params={info['summary']['best_params']}"
+        )
+        return
 
     if "compare" in cfg:
         from src.compare.pipeline import run_compare

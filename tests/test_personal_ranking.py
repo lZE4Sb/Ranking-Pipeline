@@ -286,6 +286,69 @@ def test_personal_window_mismatch_and_feature_permutation(tmp_path):
     )
 
 
+def test_personal_reuse_upstream_stages_and_tamper(tmp_path):
+    import hashlib
+    import shutil
+
+    slices = _two_train_slices(tmp_path)
+    parent_cfg = _pcfg(tmp_path, slices, model=_model_cfg(), run_id="p_reuse_parent")
+    parent_root = run_personal(parent_cfg, stage="all")["output_dir"]
+    parent_tag = "2015-08-10_train"
+    parent_hashes = {
+        name: hashlib.sha256((parent_root / parent_tag / name).read_bytes()).hexdigest()
+        for name in ("candidates.parquet", "features.parquet")
+    }
+    child_data = OmegaConf.to_container(parent_cfg, resolve=True)
+    child_data["personal"]["run_id"] = "p_reuse_child"
+    child_data["personal"]["model"]["depth"] = 3
+    child_data["personal"]["reuse_from"] = str(parent_root)
+    child_cfg = OmegaConf.create(child_data)
+    child_info = run_personal(child_cfg, stage="all")
+    child_root = child_info["output_dir"]
+    meta = child_info["metadata"]
+    assert meta["reuse"]["from_run_id"] == "p_reuse_parent"
+    assert meta["reuse"]["stages"] == ["als", "retrieve", "features"]
+    for name in ("candidates.parquet", "features.parquet"):
+        assert (child_root / parent_tag / name).read_bytes() == (
+            parent_root / parent_tag / name
+        ).read_bytes()
+    assert (
+        child_root / parent_tag / "als" / "item_factors.npy"
+    ).read_bytes() == (parent_root / parent_tag / "als" / "item_factors.npy").read_bytes()
+    # Родительские файлы не изменены.
+    for name, digest in parent_hashes.items():
+        assert hashlib.sha256((parent_root / parent_tag / name).read_bytes()).hexdigest() == digest
+    assert meta["timings"]["als_sec"] < 2.0
+    assert meta["timings"]["retrieve_sec"] < 2.0
+    assert meta["timings"]["features_sec"] < 2.0
+    assert (child_root / parent_tag / "ranker" / "model.cbm").is_file()
+    # Повторный apply/evaluate дочернего запуска работает без fit.
+    before_ranked = hashlib.sha256(
+        (child_root / parent_tag / "ranked_candidates.parquet").read_bytes()
+    ).hexdigest()
+    run_personal(child_cfg, stage="apply")
+    run_personal(child_cfg, stage="evaluate")
+    assert hashlib.sha256(
+        (child_root / parent_tag / "ranked_candidates.parquet").read_bytes()
+    ).hexdigest() == before_ranked
+    # Несовместимые параметры ALS не переиспользуются.
+    bad_data = OmegaConf.to_container(child_cfg, resolve=True)
+    bad_data["personal"]["run_id"] = "p_reuse_bad_cfg"
+    bad_data["personal"]["als"]["factors"] = 8
+    with pytest.raises(ValueError, match="reuse_from config differs"):
+        run_personal(OmegaConf.create(bad_data), stage="all")
+    # Подмена входного файла родителя ловится.
+    tampered = tmp_path / "parent_tampered"
+    shutil.copytree(parent_root, tampered)
+    cand = tampered / parent_tag / "candidates.parquet"
+    cand.write_bytes(cand.read_bytes() + b"x")
+    tamper_data = OmegaConf.to_container(child_cfg, resolve=True)
+    tamper_data["personal"]["run_id"] = "p_reuse_tampered"
+    tamper_data["personal"]["reuse_from"] = str(tampered)
+    with pytest.raises(ValueError, match="reuse_from.*checksum mismatch"):
+        run_personal(OmegaConf.create(tamper_data), stage="all")
+
+
 def test_personal_apply_tie_break_equal_scores_and_shuffle(tmp_path, monkeypatch):
     from src.personal.features import apply_ranker_to_hybrid
 

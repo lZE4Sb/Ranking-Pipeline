@@ -22,3 +22,4 @@ dependencies:
       - transformers==5.27.1
       - implicit==0.7.3
       - threadpoolctl==3.8.0
+      - optuna==5.1.0

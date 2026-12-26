@@ -97,7 +97,7 @@ def _tag_for(cutoff_utc: str, split: str) -> str:
 def _policy_snapshot(cfg) -> dict:
     p = OmegaConf.to_container(cfg.personal, resolve=True)
     p = dict(p)
-    for key in ("run_id", "output_root", "model"):
+    for key in ("run_id", "output_root", "model", "reuse_from"):
         p.pop(key, None)
     return {"seed": int(cfg.general.seed), "debug": bool(cfg.general.debug), "personal": p}
 
@@ -283,7 +283,103 @@ def _prepare_stage(cfg, root: Path, metadata: dict) -> dict:
     return metadata
 
 
+def _reuse_upstream(cfg, root: Path, metadata: dict) -> dict:
+    """Скопировать ALS/retrieve/features из parent-запуска с проверкой хешей."""
+    reuse_from = cfg.personal.get("reuse_from")
+    if reuse_from is None:
+        return metadata
+    source_root = Path(str(reuse_from))
+    src_meta_path = source_root / "metadata.json"
+    if not src_meta_path.is_file():
+        raise FileNotFoundError(f"reuse_from metadata not found: {src_meta_path}")
+    src_meta = _read_json(src_meta_path)
+    if src_meta.get("format_version") != 2:
+        raise ValueError("reuse_from requires personal format_version=2")
+    if src_meta.get("test_used") is not False:
+        raise ValueError("reuse_from must have test_used=false")
+    if src_meta.get("debug") != metadata.get("debug"):
+        raise ValueError("reuse_from debug differs from target run")
+    if src_meta.get("personal_config") != _policy_snapshot(cfg):
+        raise ValueError("reuse_from config differs from target config")
+    if src_meta.get("slices") != metadata.get("slices"):
+        raise ValueError("reuse_from slice manifest differs from target slices")
+    src_checks = src_meta.get("artifact_checksums", {})
+    if not src_checks:
+        raise ValueError("reuse_from artifact checksums missing")
+    reused_files = {}
+    for tag in metadata["slices"]:
+        # ALS snapshot
+        als_entry = src_meta.get("als", {}).get(tag)
+        if not isinstance(als_entry, dict):
+            raise ValueError(f"reuse_from missing ALS for {tag}")
+        src_als = source_root / tag / "als"
+        dst_als = root / tag / "als"
+        if not src_als.is_dir():
+            raise ValueError(f"reuse_from missing ALS directory for {tag}")
+        dst_als.mkdir(parents=True, exist_ok=True)
+        expected_meta = als_entry.get("metadata_sha256")
+        if not expected_meta or _sha256_file(src_als / "metadata.json") != expected_meta:
+            raise ValueError(f"reuse_from ALS metadata checksum mismatch for {tag}")
+        if src_checks.get(f"{tag}/als/metadata.json") != expected_meta:
+            raise ValueError(f"reuse_from manifest ALS metadata checksum mismatch for {tag}")
+        for name, expected in als_entry.get("artifact_sha256", {}).items():
+            src_file = src_als / name
+            if not src_file.is_file() or _sha256_file(src_file) != expected:
+                raise ValueError(f"reuse_from ALS artifact checksum mismatch: {tag}/{name}")
+            if src_checks.get(f"{tag}/als/{name}") != expected:
+                raise ValueError(f"reuse_from manifest ALS checksum mismatch: {tag}/{name}")
+        shutil.copytree(src_als, dst_als, dirs_exist_ok=True)
+        # Candidate table
+        ret_entry = src_meta.get("retrieval", {}).get(tag)
+        if not isinstance(ret_entry, dict):
+            raise ValueError(f"reuse_from missing retrieval for {tag}")
+        cand_expected = ret_entry.get("artifact_sha256", {}).get("candidates.parquet")
+        src_cand = source_root / tag / "candidates.parquet"
+        if not cand_expected or not src_cand.is_file() or _sha256_file(src_cand) != cand_expected:
+            raise ValueError(f"reuse_from candidates checksum mismatch for {tag}")
+        if src_checks.get(f"{tag}/candidates.parquet") != cand_expected:
+            raise ValueError(f"reuse_from manifest candidates checksum mismatch for {tag}")
+        dst_cand = root / tag / "candidates.parquet"
+        dst_cand.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_cand, dst_cand)
+        # Feature table
+        feat_entry = src_meta.get("features", {}).get(tag)
+        if not isinstance(feat_entry, dict):
+            raise ValueError(f"reuse_from missing features for {tag}")
+        feat_expected = feat_entry.get("features_sha256")
+        src_feat = source_root / tag / "features.parquet"
+        if not feat_expected or not src_feat.is_file() or _sha256_file(src_feat) != feat_expected:
+            raise ValueError(f"reuse_from features checksum mismatch for {tag}")
+        if src_checks.get(f"{tag}/features.parquet") != feat_expected:
+            raise ValueError(f"reuse_from manifest features checksum mismatch for {tag}")
+        if feat_entry.get("candidates_sha256") != cand_expected:
+            raise ValueError(f"reuse_from feature candidates provenance mismatch for {tag}")
+        if feat_entry.get("als_metadata_sha256") != expected_meta:
+            raise ValueError(f"reuse_from feature ALS provenance mismatch for {tag}")
+        dst_feat = root / tag / "features.parquet"
+        shutil.copy2(src_feat, dst_feat)
+        reused_files[tag] = {
+            "als_metadata_sha256": expected_meta,
+            "candidates_sha256": cand_expected,
+            "features_sha256": feat_expected,
+        }
+    out = dict(metadata)
+    out["als"] = {tag: dict(src_meta["als"][tag]) for tag in metadata["slices"]}
+    out["retrieval"] = {tag: dict(src_meta["retrieval"][tag]) for tag in metadata["slices"]}
+    out["features"] = {tag: dict(src_meta["features"][tag]) for tag in metadata["slices"]}
+    out["reuse"] = {
+        "from_dir": str(source_root),
+        "from_run_id": src_meta.get("run_id"),
+        "from_metadata_sha256": _sha256_file(src_meta_path),
+        "stages": ["als", "retrieve", "features"],
+        "files": reused_files,
+    }
+    return out
+
+
 def _als_stage(cfg, root: Path, metadata: dict) -> dict:
+    from src.personal.als import ALS_ARTIFACT_FILES
+
     t0 = time.perf_counter()
     als_cfg = cfg.personal.als
     als_meta = {}
@@ -291,6 +387,21 @@ def _als_stage(cfg, root: Path, metadata: dict) -> dict:
         info = _validate_slice(entry, cfg)
         if info["checksums"] != entry["checksums"]:
             raise ValueError(f"{tag}: slice checksums changed")
+        if tag in metadata.get("als", {}):
+            reused = metadata["als"][tag]
+            als_dir = root / tag / "als"
+            meta_path = als_dir / "metadata.json"
+            if not meta_path.is_file() or _sha256_file(meta_path) != reused.get(
+                "metadata_sha256"
+            ):
+                raise ValueError(f"{tag}: ALS metadata checksum mismatch")
+            for name in ALS_ARTIFACT_FILES:
+                path = als_dir / name
+                expected = reused.get("artifact_sha256", {}).get(name)
+                if not expected or not path.is_file() or _sha256_file(path) != expected:
+                    raise ValueError(f"{tag}: ALS artifact checksum mismatch: {name}")
+            als_meta[tag] = reused
+            continue
         data, snap_info = fit_snapshot(
             entry["slice_dir"],
             target_ms=int(entry["cutoff_ms"]),
@@ -703,6 +814,14 @@ def _retrieve_stage(cfg, root: Path, metadata: dict) -> dict:
         info = _validate_slice(entry, cfg)
         if info["checksums"] != entry["checksums"]:
             raise ValueError(f"{tag}: slice checksums changed")
+        if tag in metadata.get("retrieval", {}):
+            reused = metadata["retrieval"][tag]
+            cand_path = root / tag / "candidates.parquet"
+            expected = reused.get("artifact_sha256", {}).get("candidates.parquet")
+            if not expected or not cand_path.is_file() or _sha256_file(cand_path) != expected:
+                raise ValueError(f"{tag}: candidates.parquet checksum mismatch")
+            diagnostics[tag] = reused
+            continue
         als_dir = root / tag / "als"
         model = load_snapshot(als_dir)
         if model.metadata.get("cutoff_ms") != entry["cutoff_ms"]:
@@ -951,6 +1070,18 @@ def _features_stage(cfg, root: Path, metadata: dict) -> dict:
         info = _validate_slice(entry, cfg)
         if info["checksums"] != entry["checksums"]:
             raise ValueError(f"{tag}: slice checksums changed")
+        if tag in metadata.get("features", {}):
+            reused = metadata["features"][tag]
+            if reused.get("schema_version") != PERSONAL_SCHEMA_VERSION:
+                raise ValueError(f"{tag}: reused feature schema mismatch")
+            if reused.get("feature_names") != list(PERSONAL_FEATURE_COLUMNS):
+                raise ValueError(f"{tag}: reused feature names mismatch")
+            feat_path = root / tag / "features.parquet"
+            expected = reused.get("features_sha256")
+            if not expected or not feat_path.is_file() or _sha256_file(feat_path) != expected:
+                raise ValueError(f"{tag}: features.parquet checksum mismatch")
+            features_meta[tag] = reused
+            continue
         ret = metadata.get("retrieval", {}).get(tag, {})
         cand_sha = ret.get("artifact_sha256", {}).get("candidates.parquet")
         if not cand_sha or _sha256_file(root / tag / "candidates.parquet") != cand_sha:
@@ -1520,6 +1651,8 @@ def run_personal(cfg, *, stage: str = "all", output_dir: str | Path | None = Non
                 "artifact_checksums": {},
             }
             metadata = _prepare_stage(cfg, staging, metadata)
+            if cfg.personal.get("reuse_from") is not None:
+                metadata = _reuse_upstream(cfg, staging, metadata)
             if stage == "all":
                 metadata = _als_stage(cfg, staging, metadata)
                 metadata = _retrieve_stage(cfg, staging, metadata)
