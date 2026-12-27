@@ -1192,6 +1192,14 @@ def _validate_personal_optuna(root: DictConfig) -> None:
     validate_personal_optuna_config(root)
 
 
+def _validate_personal_api(root: DictConfig) -> None:
+    if "personal_api" not in root:
+        return
+    from src.personal.api import validate_personal_api_config
+
+    validate_personal_api_config(root)
+
+
 def _validate_personal_analysis(root: DictConfig) -> None:
     if "personal_analysis" not in root:
         return
@@ -1221,6 +1229,9 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         return cfg
     if "personal_analysis" in cfg:
         _validate_personal_analysis(cfg)
+        return cfg
+    if "personal_api" in cfg:
+        _validate_personal_api(cfg)
         return cfg
     if "retailrocket" in cfg:
         _validate_retailrocket(cfg)
@@ -1910,6 +1921,7 @@ def parse_args(argv=None):
             "compare",
             "optuna",
             "analyze",
+            "serve",
             "all",
         ],
         default="all",
@@ -1931,6 +1943,14 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "personal_api" in cfg:
+        from src.personal.api import serve_personal_api
+
+        if args.stage != "serve":
+            raise ValueError("personal_api profile supports only --stage serve")
+        serve_personal_api(cfg)
+        return
 
     if "personal_analysis" in cfg:
         from src.personal.analysis import run_personal_analysis

@@ -712,6 +712,27 @@ python -m main --config configs/personal_analysis.yaml --stage analyze
 Validation 24.08 и test не используются; профиль по умолчанию не меняется.
 
 
+## Расширение 15: API инференса personal
+
+`src/personal/api.py` поднимает FastAPI поверх `PersonalInferencePack`
+(personal `hybrid + CatBoost`, ALS из зафиксированного запуска). Проверка
+checksum/срезов выполняется при старте; fit и чтение `judgments.parquet` не
+выполняются.
+
+```powershell
+python -m main --config configs/personal_api.yaml --stage serve
+```
+
+- `GET /health` — run_id/tag/cutoff, хеши модели/ALS/ranker, схема `personal_v1`,
+  `known_requests`, `test_used=false`.
+- `POST /rank` — JSON `{"request_ids": ["..."]}` (до `max_requests`, без дублей и
+  неизвестных ID); ответ содержит сгруппированные `items` с `item_id`,
+  `final_rank`, `ranker_score`, `origin` и provenance.
+- Optional-зависимости: `fastapi==0.168.4`, `uvicorn==0.58.0`, `httpx==0.29.0`
+  (httpx нужен для TestClient). Ошибка входа — 400; подмена артефакта
+  отклоняется при создании приложения.
+
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;
