@@ -690,6 +690,28 @@ seed и полной истории/индексе; objective — среднее
 которая импортируется только в стадии `optuna`.
 
 
+## Этап 14: инференс, расширенные метрики, SHAP и ошибки
+
+- `src/personal/inference.py::PersonalInferencePack` загружает сохранённые ALS и CatBoost
+  ranker (`personal_v1`), проверяет checksum/срезы и строит ranked-выдачу без fit и без
+  чтения `judgments.parquet`.
+- `src/personal/extended_metrics.py` добавляет `NDCG@10/100` (гейны `2^label−1` для
+  label 1/2/3), `Precision@10`, `MAP@100`, `coverage`, `novelty` и `novel_item_share`.
+- `src/personal/analysis.py` + `configs/personal_analysis.yaml` формируют отчёт по
+  сохранённому train-запуску: расширенные метрики, парные bootstrap-интервалы,
+  SHAP (`TreeExplainer`), анализ ошибок по истории/целям и проверку инференса:
+
+```powershell
+python -m main --config configs/personal_analysis.yaml --stage analyze
+```
+
+Нужна optional-зависимость `shap==0.46.0` (импортируется только в анализе). Выходы —
+`outputs/analysis/{run_id}/`: `extended_metrics.json`, `comparisons.json`,
+`error_analysis.json`, `shap.json`, `shap_values_sample.parquet`,
+`inference_check.json`, `per_request_extended.parquet`, `report.md`, `manifest.json`.
+Validation 24.08 и test не используются; профиль по умолчанию не меняется.
+
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

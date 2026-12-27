@@ -1192,6 +1192,14 @@ def _validate_personal_optuna(root: DictConfig) -> None:
     validate_personal_optuna_config(root)
 
 
+def _validate_personal_analysis(root: DictConfig) -> None:
+    if "personal_analysis" not in root:
+        return
+    from src.personal.analysis import validate_personal_analysis_config
+
+    validate_personal_analysis_config(root)
+
+
 def _validate_compare(root: DictConfig) -> None:
     if "compare" not in root:
         return
@@ -1210,6 +1218,9 @@ def load_config(path: str | Path = "config.yaml") -> DictConfig:
         return cfg
     if "personal_optuna" in cfg:
         _validate_personal_optuna(cfg)
+        return cfg
+    if "personal_analysis" in cfg:
+        _validate_personal_analysis(cfg)
         return cfg
     if "retailrocket" in cfg:
         _validate_retailrocket(cfg)
@@ -1898,6 +1909,7 @@ def parse_args(argv=None):
             "features",
             "compare",
             "optuna",
+            "analyze",
             "all",
         ],
         default="all",
@@ -1919,6 +1931,19 @@ def main(argv=None) -> None:
     print(f"Python version: {sys.version}")
     print(f"seed={seed}")
     print(f"debug={debug}")
+
+    if "personal_analysis" in cfg:
+        from src.personal.analysis import run_personal_analysis
+
+        if args.stage != "analyze":
+            raise ValueError("personal_analysis profile supports only --stage analyze")
+        info = run_personal_analysis(cfg, stage=args.stage)
+        print(
+            f"personal_analysis stage={args.stage} output={info['output_dir']} "
+            f"shap={info['summary']['shap_status']} "
+            f"inference={info['summary']['inference_status']}"
+        )
+        return
 
     if "personal_optuna" in cfg:
         from src.personal.optuna import run_personal_optuna

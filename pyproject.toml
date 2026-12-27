@@ -49,6 +49,9 @@ personal = [
 optuna = [
     "optuna==5.1.0",
 ]
+analysis = [
+    "shap==0.46.0",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
