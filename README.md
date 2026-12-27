@@ -733,6 +733,31 @@ python -m main --config configs/personal_api.yaml --stage serve
   отклоняется при создании приложения.
 
 
+## Расширение 16: Docker (CPU)
+
+`Dockerfile` собирает два таргета на `python:3.11-slim`:
+- `base` — runtime для API (`fastapi`, `uvicorn`, `catboost`, `implicit`, `scipy`,
+  `numpy`, `polars`, `omegaconf`, `libgomp1`), non-root пользователь, healthcheck
+  на `/health`; артефакты не вшиваются в образ, а монтируются read-only.
+- `test` — дополнительно pytest/optuna/shap/mlflow/lightgbm/bm25s/faiss и
+  остальные тестовые зависимости.
+
+```powershell
+docker compose build personal-api personal-api-test
+docker compose up -d personal-api
+# GET http://127.0.0.1:8000/health, POST /rank
+docker compose run --rm --no-deps personal-api-test   # pytest в контейнере
+docker compose down
+```
+
+`docker-compose.yml` монтирует `./outputs/personal`, `./outputs/retailrocket`
+и `./configs` read-only в `/app`; конфиг контейнера —
+`configs/personal_api_docker.yaml` (`host: 0.0.0.0`). Для контейнерных тестов
+также монтируются `./data` и `./reports` read-only (нужны интеграционным
+проверкам WANDS). `.dockerignore` исключает данные, outputs, notebooks и
+локальные патчи/архивы.
+
+
 ## Конфиг (`config.yaml`)
 
 - `general.seed` — целое в `[0, 2**32)` для `numpy.random.seed`;

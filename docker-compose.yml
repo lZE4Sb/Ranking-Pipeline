@@ -1,0 +1,36 @@
+services:
+  personal-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: base
+    image: ranking-pipeline-api:local
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./outputs/personal:/app/outputs/personal:ro
+      - ./outputs/retailrocket:/app/outputs/retailrocket:ro
+      - ./configs:/app/configs:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  personal-api-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: test
+    image: ranking-pipeline-api-test:local
+    volumes:
+      - ./outputs/personal:/app/outputs/personal:ro
+      - ./outputs/retailrocket:/app/outputs/retailrocket:ro
+      - ./configs:/app/configs:ro
+      - ./data:/app/data:ro
+    command: ["pytest", "-q", "-o", "cache_dir=/tmp/pytest_cache"]
