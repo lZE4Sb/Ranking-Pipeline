@@ -107,7 +107,7 @@ class PersonalInferencePack:
             tag = matches[0]
         _require(tag in slices, f"unknown slice tag {tag!r}")
         entry = slices[tag]
-        slice_dir = Path(str(entry["slice_dir"]))
+        slice_dir = Path(str(entry["slice_dir"]).replace("\\", "/"))
         slice_meta_path = slice_dir / "metadata.json"
         _require(slice_meta_path.is_file(), f"missing slice metadata: {slice_meta_path}")
         slice_meta = json.loads(slice_meta_path.read_text(encoding="utf-8"))

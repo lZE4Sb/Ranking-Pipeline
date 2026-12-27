@@ -70,7 +70,7 @@ def create_app(cfg):
     normalized = validate_personal_api_config(
         OmegaConf.to_container(cfg, resolve=True) if hasattr(cfg, "keys") else cfg
     )
-    run_dir = Path(normalized["personal_run"])
+    run_dir = Path(normalized["personal_run"].replace("\\", "/"))
     pack = PersonalInferencePack.load(run_dir, date=normalized["date"])
     slice_dir = Path(pack.manifest.slice_dir)
     requests = pl.read_parquet(slice_dir / "requests.parquet", columns=[REQUEST_ID])

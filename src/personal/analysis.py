@@ -198,7 +198,8 @@ def _shap_for_run(run, dates: list[str], cfg) -> tuple[dict, dict]:
             result[date] = {"status": "missing_ranker_or_features"}
             continue
         requests = pl.read_parquet(
-            Path(run.slices[tag]["slice_dir"]) / "requests.parquet",
+            Path(str(run.slices[tag]["slice_dir"]).replace("\\", "/"))
+            / "requests.parquet",
             columns=[REQUEST_ID],
         )[REQUEST_ID].to_list()
         ids = sorted(requests)
@@ -278,7 +279,8 @@ def _inference_check(run, dates: list[str], cfg) -> dict:
         if not (run.run_dir / tag / "ranker" / "model.cbm").is_file():
             continue
         requests = pl.read_parquet(
-            Path(run.slices[tag]["slice_dir"]) / "requests.parquet",
+            Path(str(run.slices[tag]["slice_dir"]).replace("\\", "/"))
+            / "requests.parquet",
             columns=[REQUEST_ID],
         )[REQUEST_ID].to_list()
         ids = sorted(str(x) for x in requests)
@@ -503,7 +505,7 @@ def run_personal_analysis(cfg, *, stage: str = "analyze", output_dir: str | Path
     for date in normalized["dates"]:
         tag = run.tag_for(date, "train")
         summary = run.summaries[tag]
-        slice_dir = Path(run.slices[tag]["slice_dir"])
+        slice_dir = Path(str(run.slices[tag]["slice_dir"]).replace("\\", "/"))
         history = pl.read_parquet(slice_dir / "history_events.parquet")
         requests = pl.read_parquet(
             slice_dir / "requests.parquet", columns=[REQUEST_ID, "user_id"]

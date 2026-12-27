@@ -272,7 +272,7 @@ def _load_personal_run(
                  f"{tag}: unsupported personal train date {cutoff_utc}")
         _require(cutoff_ms + 7 * DAY_MS == int(entry.get("horizon_end_ms", -1)),
                  f"{tag}: personal horizon must be 7 days")
-        slice_dir = Path(str(entry.get("slice_dir")))
+        slice_dir = Path(str(entry.get("slice_dir")).replace("\\", "/"))
         slice_meta = read_json(slice_dir / "metadata.json")
         _require(slice_meta.get("task") == "personal", f"{tag}: slice task mismatch")
         _require(slice_meta.get("split") == entry.get("split"), f"{tag}: slice split mismatch")
